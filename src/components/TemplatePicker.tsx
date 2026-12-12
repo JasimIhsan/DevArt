@@ -12,16 +12,16 @@ const CARD = {
   border: '1px solid var(--line)', borderRadius: 12, background: 'var(--bg)', color: 'var(--fg)', cursor: 'pointer', height: '100%',
 } as const;
 
-const TYPE_LABEL: Partial<Record<DiagramType, string>> = { architecture: 'Architecture', sequence: 'Sequence', erd: 'ERD', flowchart: 'Flow chart' };
+const TYPE_LABEL: Partial<Record<DiagramType, string>> = { architecture: 'Architecture', sequence: 'Sequence', erd: 'Database', docdb: 'Documents', flowchart: 'Flow chart' };
 
-export function TemplatePicker() {
+export function TemplatePicker({ folderId = null }: { folderId?: string | null }) {
   const nav = useNavigate();
   const [busy, setBusy] = useState<string | null>(null);
 
   const start = async (t: DiagramTemplate) => {
     setBusy(t.id);
     try {
-      nav(`/f/${await createFromTemplate(t)}`);
+      nav(`/f/${await createFromTemplate(t, folderId)}`);
     } catch (e) {
       toastError(e);
       setBusy(null);

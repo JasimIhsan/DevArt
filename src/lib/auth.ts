@@ -15,8 +15,9 @@ export function useSession() {
   return session;
 }
 
+/** Comes back to the page you signed in from, so a shared link still opens after signing in. */
 export const signInWithGoogle = () =>
-  supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: `${location.origin}/` } });
+  supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: `${location.origin}${location.pathname.startsWith('/f/') ? location.pathname : '/'}` } });
 
 export const signOut = () => supabase.auth.signOut();
 

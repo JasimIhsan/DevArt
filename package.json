@@ -12,7 +12,10 @@
     "typecheck": "tsc --noEmit",
     "icons": "node tools/make-icons.ts",
     "mcp:bundle": "node tools/bundle-mcp.ts",
-    "import:local": "node --env-file=.env.local tools/import-local-data.ts"
+    "import:local": "node --env-file=.env.local tools/import-local-data.ts",
+    "supabase:deploy": "bash tools/supabase-deploy.sh",
+    "supabase:check": "bash tools/supabase-deploy.sh --dry-run",
+    "supabase:migrations": "bash tools/check-migrations.sh"
   },
   "engines": {
     "node": ">=24"

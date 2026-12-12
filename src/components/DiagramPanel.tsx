@@ -6,7 +6,8 @@ import { toMermaid } from '../core/mermaid.ts';
 import { addEdge, DRAGGABLE_TYPES, moveNode, relayout, removeEdge, removeNode, reverseEdge, setNodeProps, updateEdge, VISUAL_TYPES, type PropValue } from '../core/dslEdit.ts';
 import { ICON_NAMES } from '../core/icons.ts';
 import { BORDER_STYLES, BORDER_WIDTHS, NODE_SHAPES, NODE_STYLE_PROPS, TEXT_ALIGNS, TEXT_VALIGNS } from '../core/types.ts';
-import type { CanvasElement, DiagramSelection, DiagramType } from '../core/types.ts';
+import { isDbType, type CanvasElement, type DiagramSelection, type DiagramType } from '../core/types.ts';
+import { DbOverview, RelationForm, TableForm } from './DbPanel.tsx';
 import { toast } from '../lib/ui.ts';
 import { confirmDialog } from './ConfirmDialog.tsx';
 import { CodeBox, Icon } from './ui.tsx';
@@ -52,6 +53,59 @@ interface Props {
   onSelection: (s: DiagramSelection | null) => void;
 }
 
+
+const PANEL_KEY = 'devart.panelWidth';
+const PANEL_MIN = 240;
+const PANEL_DEFAULT = 264;
+/** The widest the panel may be: most of the screen, but never so wide the canvas disappears. */
+const panelMax = () => Math.max(PANEL_MIN, Math.min(760, Math.round(window.innerWidth * 0.55)));
+const clampPanel = (n: number) => Math.round(Math.min(panelMax(), Math.max(PANEL_MIN, n)));
+
+/** The panel's width, remembered between visits. */
+function usePanelWidth() {
+  const [width, setWidth] = useState(() => {
+    try { const v = Number(localStorage.getItem(PANEL_KEY)); return v ? clampPanel(v) : PANEL_DEFAULT; } catch { return PANEL_DEFAULT; }
+  });
+  const change = (next: number, save = true) => {
+    const w = clampPanel(next);
+    setWidth(w);
+    if (save) try { localStorage.setItem(PANEL_KEY, String(w)); } catch { /* storage off */ }
+  };
+  return [width, change] as const;
+}
+
+/** A drag handle on the panel's left edge. Double-click resets the width; the arrow keys nudge it. */
+function PanelResizer({ width, onChange }: { width: number; onChange: (w: number, save?: boolean) => void }) {
+  const start = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX, w0 = width;
+    const prevSelect = document.body.style.userSelect, prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const move = (ev: PointerEvent) => onChange(w0 + x0 - ev.clientX, false);
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      document.body.style.userSelect = prevSelect;
+      document.body.style.cursor = prevCursor;
+      onChange(w0 + x0 - ev.clientX, true);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+  return (
+    <div
+      className="dpanel-resize" role="separator" aria-orientation="vertical" aria-label="Resize the properties panel" aria-valuemin={PANEL_MIN} aria-valuemax={panelMax()} aria-valuenow={width}
+      tabIndex={0} title="Drag to resize. Double-click to reset." onPointerDown={start} onDoubleClick={() => onChange(PANEL_DEFAULT)}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); onChange(width + (e.shiftKey ? 64 : 16)); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); onChange(width - (e.shiftKey ? 64 : 16)); }
+        else if (e.key === 'Home') { e.preventDefault(); onChange(PANEL_DEFAULT); }
+      }}
+    />
+  );
+}
+
 export function DiagramPanel({ doc, element: el, canDelete, selection, onSelection }: Props) {
   const type: DiagramType = el.diagramType ?? 'architecture';
   const code = el.code ?? '';
@@ -77,11 +131,21 @@ export function DiagramPanel({ doc, element: el, canDelete, selection, onSelecti
     }
   };
   const edit = (next: string) => applyVisualEdit(doc, el.id, next);
+  const db = isDbType(type);
+  const [panelWidth, setPanelWidth] = usePanelWidth();
+  /** Puts a new diagram beside this one on the canvas. */
+  const addDiagram = (diagramType: DiagramType, newCode: string, title: string) => {
+    const size = diagramSize({ diagramType, code: newCode });
+    const fresh: CanvasElement = { id: crypto.randomUUID().slice(0, 12), type: 'diagram', diagramType, code: newCode, title, x: el.x + el.w + 80, y: el.y, z: el.z + 1, ...size };
+    undoStep(doc, () => doc.getMap<CanvasElement>('elements').set(fresh.id, fresh));
+    toast('Added a document design beside this one.');
+  };
   const sel = selection?.diagramId === el.id ? selection : null;
   const node = sel?.kind === 'node' ? d.nodes.find((n) => n.id === sel.id) : undefined;
   const edgeIndex = sel?.kind === 'edge' ? Number(sel.id) : -1;
   const edge = d.edges[edgeIndex];
   const nameOf = (id: string) => d.nodes.find((n) => n.id === id)?.props.label ?? id;
+  const dbCommon = { doc, type, code, d, title: el.title, edit, onSelection, diagramId: el.id };
   const dashed = edge && (edge.props.style === 'dashed' || edge.op === '-->' || edge.op === '--');
   const heads = !edge ? 'one' : edge.op === '<>' ? 'both' : edge.op === '-' || edge.op === '--' ? 'none' : 'one';
   const setEdgeLook = (nextHeads: string, nextDashed: boolean) => {
@@ -93,7 +157,9 @@ export function DiagramPanel({ doc, element: el, canDelete, selection, onSelecti
   };
 
   return (
-    <aside className="dpanel" aria-label="Properties" onKeyDown={(e) => e.stopPropagation()}>
+    <>
+    <PanelResizer width={panelWidth} onChange={setPanelWidth} />
+    <aside className="dpanel" aria-label="Properties" style={{ '--dpanel-w': `${panelWidth}px` } as React.CSSProperties} onKeyDown={(e) => e.stopPropagation()}>
       {canDelete && (
         <header>
           <input className="dpanel-title" aria-label="Diagram title" value={el.title ?? ''} onChange={(e) => applyDiagramChange(doc, el.id, { title: e.target.value })} />
@@ -101,7 +167,15 @@ export function DiagramPanel({ doc, element: el, canDelete, selection, onSelecti
         </header>
       )}
 
-      {editable && (
+      {editable && db && (
+        <div className="visual">
+          {node && <TableForm key={node.id} common={dbCommon} node={node} activeCol={sel?.col} />}
+          {!node && edge && <RelationForm common={dbCommon} index={edgeIndex} />}
+          {!node && !edge && <DbOverview common={dbCommon} hasOffsets={!!el.nodeOffsets} onArrange={() => applyDiagramChange(doc, el.id, { nodeOffsets: undefined })} onAddDiagram={addDiagram} />}
+        </div>
+      )}
+
+      {editable && !db && (
         <div className="visual">
           {!node && !edge && (
             <p className="muted small">Select a component or connection to edit it.</p>
@@ -153,6 +227,7 @@ export function DiagramPanel({ doc, element: el, canDelete, selection, onSelecti
         </ul>
       )}
     </aside>
+    </>
   );
 }
 

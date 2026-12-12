@@ -51,8 +51,10 @@ test('round trip keeps the sequence sample\'s participants, messages, and blocks
 test('round trip keeps the ERD sample\'s tables, columns, and relationships', () => {
   const src = parseDiagram('erd', SYNTAX_REFERENCE.erd);
   const { d } = imported(toMermaid('erd', SYNTAX_REFERENCE.erd));
-  assert.deepEqual(d.tables.map((t) => [t.id, t.columns]), src.tables.map((t) => [t.id, t.columns]));
-  assert.deepEqual(d.relations.map((r) => [r.from, r.op, r.to, r.label]), src.relations.map((r) => [r.from, r.op, r.to, r.label]));
+  // Mermaid keeps names, types, keys, and cardinality; defaults and not-null flags have no Mermaid equivalent.
+  const shape = (x: typeof src) => x.tables.map((t) => [t.id, t.columns.map((c) => [c.name, c.type, c.pk, c.fk, c.unique])]);
+  assert.deepEqual(shape(d), shape(src));
+  assert.deepEqual(d.relations.map((r) => [r.from, r.fromCard, r.toCard, r.to, r.label]), src.relations.map((r) => [r.from, r.fromCard, r.toCard, r.to, r.label]));
 });
 
 test('hand-written flowcharts: shapes, link forms, chains, &, subgraphs, and styles', () => {
@@ -136,7 +138,7 @@ test('hand-written ERDs: cardinalities, keys, quoted labels, and empty entities'
   }
   SKU {}`);
   assert.deepEqual(d.tables.map((t) => t.id), ['CUSTOMER', 'ORDER', 'LINE-ITEM', 'DELIVERY-ADDRESS', 'PRODUCT', 'SKU']);
-  assert.deepEqual(d.tables[0].columns, [{ name: 'name', type: 'string', attrs: [] }, { name: 'id', type: 'string', attrs: ['pk'] }, { name: 'address_id', type: 'int', attrs: ['fk', 'unique'] }]);
+  assert.deepEqual(d.tables[0].columns.map((c) => ({ name: c.name, type: c.type, attrs: c.attrs })), [{ name: 'name', type: 'string', attrs: [] }, { name: 'id', type: 'string', attrs: ['pk'] }, { name: 'address_id', type: 'int', attrs: ['fk', 'unique'] }]);
   assert.deepEqual(d.relations.map((r) => [r.from, r.op, r.to, r.label]), [
     ['CUSTOMER', '<', 'ORDER', 'places'], ['ORDER', '<', 'LINE-ITEM', 'contains items'], ['CUSTOMER', '<>', 'DELIVERY-ADDRESS', 'uses'], ['PRODUCT', '-', 'SKU', undefined],
   ]);

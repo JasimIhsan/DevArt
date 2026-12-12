@@ -1,0 +1,122 @@
+# Ships the Supabase side of DevArt: database migrations and the MCP Edge Function.
+#
+#   Pull request   checks the code, builds the function, and applies every migration to a fresh database.
+#   Merge to main  does the same, then (after an approval, if the "production" environment asks for one)
+#                  applies pending migrations to the hosted project, deploys the function, and verifies it is live.
+#   Run by hand    Actions > Supabase > Run workflow, from main. "Dry run" lists what would change and changes nothing.
+#
+# Set up once (Settings > Secrets and variables > Actions), see docs/mcp.md:
+#   secrets    SUPABASE_ACCESS_TOKEN   https://supabase.com/dashboard/account/tokens
+#              SUPABASE_DB_PASSWORD    Project Settings > Database
+#              DEVART_TOKEN            optional: a token from the app's "Connect to Claude", to test the live tools
+#   variables  SUPABASE_PROJECT_REF    optional: the project id (defaults to the DevArt project)
+#              APP_URL                 optional: the link base the function returns
+name: Supabase
+
+on:
+  pull_request:
+    paths:
+      - 'supabase/**'
+      - 'src/core/**'
+      - 'tools/bundle-mcp.ts'
+      - 'tools/supabase-deploy.sh'
+      - 'tools/check-migrations.sh'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supabase.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/**'
+      - 'src/core/**'
+      - 'tools/bundle-mcp.ts'
+      - 'tools/supabase-deploy.sh'
+      - 'tools/check-migrations.sh'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supabase.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: show what would change, change nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'cjqqnlwxmvyszyxuhmko' }}
+
+jobs:
+  # The diagram code is bundled into the function, so changes under src/core ship through here too.
+  check:
+    name: Check the code
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Build the function
+        run: npm run mcp:bundle
+
+  migrations:
+    name: Migrations apply to a new database
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Start a local Supabase and apply every migration
+        run: bash tools/check-migrations.sh
+
+  deploy:
+    name: Deploy to Supabase
+    needs: [check, migrations]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Add required reviewers to this environment (Settings > Environments) to approve each production deploy.
+    environment:
+      name: production
+    # Two deploys never run at once, and a running one is never cancelled half way through a migration.
+    concurrency:
+      group: supabase-production
+      cancel-in-progress: false
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      DEVART_TOKEN: ${{ secrets.DEVART_TOKEN }}
+      APP_URL: ${{ vars.APP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Make sure the secrets are set
+        run: |
+          [ -n "$SUPABASE_ACCESS_TOKEN" ] || { echo "::error::Add the SUPABASE_ACCESS_TOKEN secret (https://supabase.com/dashboard/account/tokens)."; exit 1; }
+          [ -n "$SUPABASE_DB_PASSWORD" ] || { echo "::error::Add the SUPABASE_DB_PASSWORD secret (Project Settings > Database)."; exit 1; }
+      # The code was already checked above, so the script skips its own checks.
+      - name: Migrate and deploy
+        run: bash tools/supabase-deploy.sh --skip-checks ${{ inputs.dry_run && '--dry-run' || '' }}
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Supabase deploy"
+            echo "- Project: \`$SUPABASE_PROJECT_REF\`"
+            echo "- Commit: \`${GITHUB_SHA::7}\`"
+            echo "- Mode: ${{ inputs.dry_run && 'dry run (nothing changed)' || 'deploy' }}"
+            echo "- Result: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

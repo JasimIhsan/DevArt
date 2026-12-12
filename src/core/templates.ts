@@ -199,6 +199,249 @@ comments.author_id > users.id: written by
 post_tags.post_id > posts.id
 post_tags.tag_id > tags.id`,
   },
+  {
+    id: 'blank-database',
+    name: 'New database design',
+    description: 'A relational design with one table to start from. Add tables, columns and relationships.',
+    type: 'erd',
+    code: `title New database
+dialect postgres
+users [icon: user, color: blue] {
+  id uuid pk
+  email varchar(255) unique not null
+  created_at timestamptz default now()
+}`,
+  },
+  {
+    id: 'blank-documents',
+    name: 'New document database',
+    description: 'A MongoDB-style design with one collection to start from. Add collections, nested fields and references.',
+    type: 'docdb',
+    code: `title New document database
+users [icon: user, color: blue] {
+  _id objectId pk
+  email string unique required
+  created_at date default now()
+}`,
+  },
+  {
+    id: 'ecommerce-erd',
+    name: 'E-commerce database (ERD)',
+    description: 'Customers place orders of products; orders have line items, and products belong to categories.',
+    type: 'erd',
+    code: `title E-commerce
+dialect postgres
+customers [icon: user, color: blue] {
+  id uuid pk
+  email varchar(255) unique not null
+  name text not null
+  created_at timestamptz default now()
+}
+addresses [color: gray] {
+  id uuid pk
+  customer_id uuid not null -> customers.id
+  line1 text not null
+  city text not null
+  country varchar(2) not null
+}
+categories [color: purple] {
+  id uuid pk
+  name text unique not null
+}
+products [icon: file, color: green] {
+  id uuid pk
+  category_id uuid -> categories.id
+  name text not null
+  price numeric(10, 2) not null
+  stock int default 0
+  index (category_id)
+}
+orders [icon: card, color: orange] {
+  id uuid pk
+  customer_id uuid not null -> customers.id
+  shipping_address_id uuid -> addresses.id
+  status text default 'pending'
+  placed_at timestamptz default now()
+}
+order_items {
+  order_id uuid -> orders.id
+  product_id uuid -> products.id
+  quantity int not null default 1
+  unit_price numeric(10, 2) not null
+  pk (order_id, product_id)
+}
+customers.id 1..1 -- 0..* orders.customer_id: places`,
+  },
+  {
+    id: 'saas-erd',
+    name: 'Multi-tenant SaaS (ERD)',
+    description: 'Organisations with members, roles and projects; every row belongs to one tenant.',
+    type: 'erd',
+    code: `title Multi-tenant SaaS
+dialect postgres
+organizations [icon: home, color: purple] {
+  id uuid pk
+  name text not null
+  slug varchar(63) unique not null
+  plan text default 'free'
+}
+users [icon: user, color: blue] {
+  id uuid pk
+  email varchar(255) unique not null
+  name text
+}
+memberships {
+  organization_id uuid -> organizations.id
+  user_id uuid -> users.id
+  role text not null default 'member'
+  pk (organization_id, user_id)
+}
+projects [icon: folder, color: green] {
+  id uuid pk
+  organization_id uuid not null -> organizations.id
+  name text not null
+  archived boolean default false
+  index (organization_id)
+}
+tasks [icon: check, color: orange] {
+  id uuid pk
+  project_id uuid not null -> projects.id
+  assignee_id uuid -> users.id
+  title text not null
+  done boolean default false
+  due_date date
+}
+audit_log [color: gray] {
+  id bigint pk auto
+  organization_id uuid not null -> organizations.id
+  actor_id uuid -> users.id
+  action text not null
+  at timestamptz default now()
+}`,
+  },
+  {
+    id: 'chat-erd',
+    name: 'Chat app database (ERD)',
+    description: 'Users join channels, post messages and react; messages can be replies.',
+    type: 'erd',
+    code: `title Chat
+dialect postgres
+users [icon: user, color: blue] {
+  id uuid pk
+  handle varchar(32) unique not null
+  avatar_url text
+}
+channels [icon: message, color: green] {
+  id uuid pk
+  name text not null
+  is_private boolean default false
+}
+channel_members {
+  channel_id uuid -> channels.id
+  user_id uuid -> users.id
+  joined_at timestamptz default now()
+  pk (channel_id, user_id)
+}
+messages [color: orange] {
+  id bigint pk auto
+  channel_id uuid not null -> channels.id
+  author_id uuid not null -> users.id
+  reply_to_id bigint -> messages.id
+  body text not null
+  sent_at timestamptz default now()
+  index (channel_id, sent_at)
+}
+reactions {
+  message_id bigint -> messages.id
+  user_id uuid -> users.id
+  emoji varchar(16) not null
+  pk (message_id, user_id, emoji)
+}`,
+  },
+  {
+    id: 'store-documents',
+    name: 'Online store (MongoDB)',
+    description: 'Users, products with nested variants, and orders that embed their items and reference the buyer.',
+    type: 'docdb',
+    code: `title Online store
+users [icon: user, color: blue] {
+  _id objectId pk
+  email string unique required
+  name string
+  addresses {
+    street string
+    city string
+    country string
+  }[]
+  created_at date default now()
+}
+products [icon: file, color: green] {
+  _id objectId pk
+  name string required
+  price decimal required
+  tags string[]
+  variants {
+    sku string unique
+    size string
+    stock int default 0
+  }[]
+}
+orders [icon: card, color: orange] {
+  _id objectId pk
+  user ref(users) required
+  status string default pending
+  items {
+    product ref(products)
+    quantity int required
+    price decimal
+  }[]
+  placed_at date default now()
+}
+reviews {
+  _id objectId pk
+  product ref(products) required
+  author ref(users) required
+  rating int required
+  body string
+}`,
+  },
+  {
+    id: 'chat-documents',
+    name: 'Chat app (Firestore)',
+    description: 'Rooms hold nested participants, messages reference their authors, and users keep a list of rooms.',
+    type: 'docdb',
+    code: `title Chat
+users [icon: user, color: blue] {
+  _id string pk
+  display_name string required
+  photo_url string
+  room_ids ref(rooms)[]
+}
+rooms [icon: message, color: green] {
+  _id string pk
+  name string required
+  created_at date default now()
+  participants {
+    user ref(users)
+    role string
+  }[]
+  last_message {
+    text string
+    sent_at date
+  }
+}
+messages [color: orange] {
+  _id string pk
+  room ref(rooms) required
+  author ref(users) required
+  text string required
+  sent_at date default now()
+  reactions {
+    emoji string
+    users ref(users)[]
+  }[]
+}`,
+  },
 ];
 
 export const templateById = (id: string) => TEMPLATES.find((t) => t.id === id);

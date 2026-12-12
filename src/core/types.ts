@@ -1,5 +1,16 @@
-export type DiagramType = 'architecture' | 'flowchart' | 'erd' | 'sequence' | 'bpmn';
-export const DIAGRAM_TYPES: DiagramType[] = ['architecture', 'flowchart', 'erd', 'sequence', 'bpmn'];
+export type DiagramType = 'architecture' | 'flowchart' | 'erd' | 'docdb' | 'sequence' | 'bpmn';
+export const DIAGRAM_TYPES: DiagramType[] = ['architecture', 'flowchart', 'erd', 'docdb', 'sequence', 'bpmn'];
+/** Database designs: tables (relational) or collections (documents). They share one grammar and renderer. */
+export const DB_TYPES: DiagramType[] = ['erd', 'docdb'];
+export const isDbType = (t: DiagramType | undefined) => t === 'erd' || t === 'docdb';
+
+/** One end of a database relationship: how many rows/documents of this side can take part, as `min..max`. */
+export const CARDINALITIES = ['1..1', '0..1', '1..*', '0..*'] as const;
+export type Cardinality = (typeof CARDINALITIES)[number];
+export type RelationKind = 'one-to-one' | 'one-to-many' | 'many-to-one' | 'many-to-many';
+export const RELATION_BADGE: Record<RelationKind, string> = { 'one-to-one': '1:1', 'one-to-many': '1:N', 'many-to-one': 'N:1', 'many-to-many': 'N:M' };
+export const SQL_DIALECTS = ['postgres', 'mysql', 'sqlite'] as const;
+export type SqlDialect = (typeof SQL_DIALECTS)[number];
 
 export type Theme = 'light' | 'dark';
 export type Point = { x: number; y: number };
@@ -74,7 +85,8 @@ export interface CanvasElement {
 }
 
 /** A node or connection picked inside a diagram on the canvas. An edge's id is its index in the code. */
-export interface DiagramSelection { diagramId: string; kind: 'node' | 'edge'; id: string }
+/** `col` is the column picked inside a selected table (its path), for database designs. */
+export interface DiagramSelection { diagramId: string; kind: 'node' | 'edge'; id: string; col?: string }
 
 export interface DiagramIssue {
   line: number;

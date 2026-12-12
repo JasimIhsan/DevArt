@@ -3,7 +3,8 @@ project_id = "devart"
 
 [auth]
 site_url = "http://localhost:5173"
-additional_redirect_urls = ["http://localhost:5173"]
+# /** lets sign-in return to a shared diagram's page (/f/<id>). The hosted project needs the same in its URL settings.
+additional_redirect_urls = ["http://localhost:5173", "http://localhost:5173/**"]
 enable_signup = true
 
 [auth.email]
@@ -15,3 +16,10 @@ enabled = true
 client_id = "env(SUPABASE_AUTH_GOOGLE_CLIENT_ID)"
 secret = "env(SUPABASE_AUTH_GOOGLE_SECRET)"
 skip_nonce_check = true
+
+# Both functions check access themselves: mcp with a DevArt token, embed through open_file as an anonymous visitor.
+[functions.mcp]
+verify_jwt = false
+
+[functions.embed]
+verify_jwt = false

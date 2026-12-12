@@ -12,6 +12,12 @@ import { parseDiagram } from '../../../src/core/dsl.ts';
 import { SYNTAX_REFERENCE } from '../../../src/core/dsl.ts';
 import { diagramSize, renderDiagram } from '../../../src/core/render.ts';
 import { TEMPLATES } from '../../../src/core/templates.ts';
+import { copyAs, copyChoices, COPY_FORMATS, type CopyFormat } from '../../../src/core/copyAs.ts';
+import { dbDropBlock } from '../../../src/core/erdEdit.ts';
+import { fromSql } from '../../../src/core/sql.ts';
+import { validateDb } from '../../../src/core/validate.ts';
+import { isDbType } from '../../../src/core/types.ts';
+import { embedSnippets } from '../../../src/core/embed.ts';
 import { DIAGRAM_TYPES, type CanvasElement, type DiagramType, type Theme } from '../../../src/core/types.ts';
 
 declare const Deno: { env: { get(k: string): string | undefined }; serve(h: (r: Request) => Response | Promise<Response>): void };
@@ -81,12 +87,25 @@ const fmtIssues = (issues: { line: number; message: string; severity: string }[]
   issues.map((i) => `${i.severity} (line ${i.line}): ${i.message}`);
 const diagramEls = (els: CanvasElement[]) => els.filter((e) => e.type === 'diagram');
 const link = (id: string) => `${APP_URL}/f/${id}`;
+const IMAGE_BASE = `${Deno.env.get('SUPABASE_URL')!.replace(/\/$/, '')}/functions/v1/embed`;
+
+/** What to paste into a Markdown file: a live image of the diagram that links to its view-only page. */
+const embedInfo = (id: string, title: string) => ({
+  ...embedSnippets({ id, title, appUrl: APP_URL, imageBase: IMAGE_BASE }),
+  note: 'Paste "markdown" into the document. The image is dark; use "markdown_light" for a light image, or "markdown_auto" to follow the reader\'s light or dark mode. The image always shows the current diagram, and clicking it opens a view-only page with zoom, pan and full screen. Anyone with the link can view; only the owner can edit, and others can ask for edit access from that page. Use "iframe" instead where the viewer allows embedded pages (MDX, Docusaurus, Notion, Obsidian) for an interactive diagram.',
+});
+
+/** Opens the link to view-only, unless it already allows more. */
+async function openLinkForViewing(uid: string, id: string) {
+  const { error } = await db.from('files').update({ link_access: 'view' }).eq('id', id).eq('owner_id', uid).eq('link_access', 'restricted');
+  if (error) throw new ToolError(error.message);
+}
 
 async function load(uid: string, id: string) {
-  const { data, error } = await db.from('files').select('id, title, canvas, updated_at').eq('id', id).eq('owner_id', uid).is('deleted_at', null).maybeSingle();
+  const { data, error } = await db.from('files').select('id, title, canvas, updated_at, link_access').eq('id', id).eq('owner_id', uid).is('deleted_at', null).maybeSingle();
   if (error) throw new ToolError(error.message);
   if (!data) throw new ToolError('No diagram with that id. Use list_diagrams to see yours.');
-  return data as { id: string; title: string; canvas: CanvasElement[]; updated_at: string };
+  return data as { id: string; title: string; canvas: CanvasElement[]; updated_at: string; link_access: string };
 }
 
 /** Checks code and returns issues; refuses code with errors so a broken diagram is never saved. */
@@ -96,6 +115,19 @@ function check(type: DiagramType, code: string) {
   const errors = issues.filter((i) => i.severity === 'error');
   if (errors.length) throw new ToolError(`The diagram code has errors, nothing was saved:\n${fmtIssues(errors).join('\n')}\nCall get_syntax_guide for the syntax.`);
   return issues.filter((i) => i.severity === 'warning');
+}
+
+/** The database design a tool should work on: a saved diagram's first erd/docdb, or code sent with it. */
+async function dbSource(uid: string, a: Args): Promise<{ type: DiagramType; code: string }> {
+  if (a.id) {
+    const f = await load(uid, uuid(a));
+    const cur = diagramEls(f.canvas).find((e) => isDbType(e.diagramType));
+    if (!cur) throw new ToolError('This file has no database diagram (erd or docdb).');
+    return { type: cur.diagramType!, code: cur.code ?? '' };
+  }
+  const type = diagramType(a, 'erd');
+  if (!isDbType(type)) throw new ToolError('"type" must be erd or docdb for database tools');
+  return { type, code: need(a, 'code', MAX_CODE + 1) };
 }
 
 const TOOLS: { name: string; description: string; inputSchema: object; run: (uid: string, a: Args) => Promise<unknown> }[] = [
@@ -117,10 +149,10 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 50.' } } },
     run: async (uid, a) => {
       const limit = Math.min(Math.max(Number(a.limit) || 50, 1), 100);
-      const { data, error } = await db.from('files').select('id, title, canvas, updated_at').eq('owner_id', uid).is('deleted_at', null).order('updated_at', { ascending: false }).limit(limit);
+      const { data, error } = await db.from('files').select('id, title, canvas, updated_at, link_access').eq('owner_id', uid).is('deleted_at', null).order('updated_at', { ascending: false }).limit(limit);
       if (error) throw new ToolError(error.message);
       return (data ?? []).map((f) => ({
-        id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id),
+        id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id), link_access: f.link_access,
         diagram_types: diagramEls(f.canvas as CanvasElement[]).map((e) => e.diagramType ?? 'architecture'),
       }));
     },
@@ -132,7 +164,8 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
     run: async (uid, a) => {
       const f = await load(uid, uuid(a));
       return {
-        id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id),
+        id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id), link_access: f.link_access,
+        ...(f.link_access !== 'restricted' ? { embed: embedInfo(f.id, f.title) } : {}),
         diagrams: diagramEls(f.canvas).map((e) => ({ element_id: e.id, type: e.diagramType ?? 'architecture', code: e.code ?? '' })),
         other_elements: f.canvas.length - diagramEls(f.canvas).length,
       };
@@ -140,25 +173,27 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
   },
   {
     name: 'create_diagram',
-    description: 'Creates a new diagram from diagram code and returns its link. Call get_syntax_guide first if unsure of the syntax. Code with errors is rejected.',
+    description: 'Creates a new diagram from diagram code and returns its link. Call get_syntax_guide first if unsure of the syntax. Code with errors is rejected. When the diagram is for a Markdown file or document (README, design doc, ADR, wiki), pass embed: true and paste the returned embed.markdown into the file instead of writing a Mermaid block.',
     inputSchema: {
       type: 'object', required: ['title', 'code'],
       properties: {
         title: { type: 'string', description: 'Diagram name, up to 200 characters.' },
         code: { type: 'string', description: 'Diagram code in DevArt syntax.' },
         type: { type: 'string', enum: DIAGRAM_TYPES, description: 'Default architecture.' },
+        embed: { type: 'boolean', description: 'Make the link view-only for anyone who has it (only the owner can edit) and return Markdown that shows a live image of the diagram. Use for diagrams going into documents.' },
       },
     },
     run: async (uid, a) => {
       const title = need(a, 'title').trim();
+      const embed = a.embed === true;
       const code = need(a, 'code', MAX_CODE + 1);
       const type = diagramType(a, 'architecture');
       const warnings = check(type, code);
       const size = diagramSize({ diagramType: type, code });
       const el: CanvasElement = { id: crypto.randomUUID().slice(0, 12), type: 'diagram', x: 0, y: 0, z: 1, ...size, diagramType: type, code, title };
-      const { data, error } = await db.from('files').insert({ owner_id: uid, title, canvas: [el] }).select('id').single();
+      const { data, error } = await db.from('files').insert({ owner_id: uid, title, canvas: [el], link_access: embed ? 'view' : 'restricted' }).select('id').single();
       if (error) throw new ToolError(error.message);
-      return { id: data.id, url: link(data.id), warnings: fmtIssues(warnings) };
+      return { id: data.id, url: link(data.id), warnings: fmtIssues(warnings), ...(embed ? { embed: embedInfo(data.id, title) } : {}) };
     },
   },
   {
@@ -193,7 +228,26 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
       }
       const { error } = await db.from('files').update({ canvas, ...(title ? { title } : {}) }).eq('id', f.id).eq('owner_id', uid);
       if (error) throw new ToolError(error.message);
-      return { id: f.id, url: link(f.id), warnings: fmtIssues(warnings) };
+      // Embedded images update by themselves; nothing in the documents needs changing.
+      return { id: f.id, url: link(f.id), warnings: fmtIssues(warnings), ...(f.link_access !== 'restricted' ? { embedded_images_update_automatically: true } : {}) };
+    },
+  },
+  {
+    name: 'share_diagram',
+    description: 'Gets the Markdown to embed an existing diagram in a document: a live image that always shows the current diagram and links to a view-only page (zoom, pan, full screen). access "view" (default) lets anyone with the link view it while only the owner can edit; teammates who want to edit ask for access from that page and the owner approves it in DevArt. access "restricted" makes it private again; embedded images then show a "private diagram" card.',
+    inputSchema: {
+      type: 'object', required: ['id'],
+      properties: { id: { type: 'string' }, access: { type: 'string', enum: ['view', 'restricted'], description: 'Default view.' } },
+    },
+    run: async (uid, a) => {
+      const f = await load(uid, uuid(a));
+      if (a.access === 'restricted') {
+        const { error } = await db.from('files').update({ link_access: 'restricted' }).eq('id', f.id).eq('owner_id', uid);
+        if (error) throw new ToolError(error.message);
+        return { id: f.id, link_access: 'restricted', url: link(f.id), note: 'Only people the owner added can open it now. Embedded images show a "private diagram" card.' };
+      }
+      await openLinkForViewing(uid, f.id);
+      return { id: f.id, link_access: f.link_access === 'edit' ? 'edit' : 'view', embed: embedInfo(f.id, f.title) };
     },
   },
   {
@@ -231,6 +285,78 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
       return { width: r.width, height: r.height, issues: fmtIssues(r.issues), svg: r.svg };
     },
   },
+  {
+    name: 'export_schema',
+    description: 'Turns a database design (an erd or docdb diagram) into code: SQL, postgres, mysql, sqlite, javascript, typescript, prisma, drizzle, typeorm, mongoose or jsonschema. Pass the id of a saved diagram, or "code" and "type" to convert code without saving. Use "tables" to export only some tables, with "include_related" to add the tables they depend on.',
+    inputSchema: {
+      type: 'object', required: ['format'],
+      properties: {
+        id: { type: 'string' }, code: { type: 'string' }, type: { type: 'string', enum: ['erd', 'docdb'] },
+        format: { type: 'string', enum: COPY_FORMATS },
+        tables: { type: 'array', items: { type: 'string' }, description: 'Only these tables or collections.' },
+        include_related: { type: 'boolean', description: 'Also include what the chosen tables reference.' },
+      },
+    },
+    run: async (uid, a) => {
+      const { type, code } = await dbSource(uid, a);
+      const format = need(a, 'format') as CopyFormat;
+      if (!copyChoices(type).some((c) => c.id === format)) throw new ToolError(`"${format}" is not available for ${type} diagrams. Use one of: ${copyChoices(type).map((c) => c.id).join(', ')}`);
+      const tables = Array.isArray(a.tables) ? a.tables.filter((t): t is string => typeof t === 'string').slice(0, 200) : undefined;
+      const d = parseDiagram(type, code);
+      const unknown = (tables ?? []).filter((t) => !d.tables.some((k) => k.id === t));
+      if (unknown.length) throw new ToolError(`No such table or collection: ${unknown.join(', ')}. This design has: ${d.tables.map((t) => t.id).join(', ') || 'none'}`);
+      return copyAs(d, format, { tables, includeRelated: a.include_related === true });
+    },
+  },
+  {
+    name: 'check_schema',
+    description: 'Reviews a database design (an erd or docdb diagram) for problems such as tables without a primary key, mismatched foreign key types, reserved words and many-to-many relationships that need a join table. Pass the id of a saved diagram, or "code" and "type".',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' }, code: { type: 'string' }, type: { type: 'string', enum: ['erd', 'docdb'] } } },
+    run: async (uid, a) => {
+      const { type, code } = await dbSource(uid, a);
+      const d = parseDiagram(type, code);
+      return { parse_issues: fmtIssues(d.issues), findings: validateDb(d).map((f) => ({ severity: f.severity, message: f.message, table: f.table, column: f.column })) };
+    },
+  },
+  {
+    name: 'import_sql',
+    description: 'Reads CREATE TABLE statements (plus ALTER TABLE ... ADD CONSTRAINT and CREATE INDEX) into a relational database design. With "id" the tables are added to that diagram (tables that already exist are left alone); otherwise a new diagram is created with "title". Anything it cannot read is listed in "skipped".',
+    inputSchema: {
+      type: 'object', required: ['sql'],
+      properties: { sql: { type: 'string' }, title: { type: 'string', description: 'Name for a new diagram.' }, id: { type: 'string', description: 'Add to this erd diagram instead of creating one.' } },
+    },
+    run: async (uid, a) => {
+      const r = fromSql(need(a, 'sql', MAX_CODE));
+      if (!r.tables) throw new ToolError(`No CREATE TABLE statements found.${r.skipped.length ? ` Skipped: ${r.skipped.slice(0, 5).join('; ')}` : ''}`);
+      if (a.id) {
+        const f = await load(uid, uuid(a));
+        const cur = diagramEls(f.canvas).find((e) => (e.diagramType ?? 'architecture') === 'erd');
+        if (!cur) throw new ToolError('That file has no erd diagram. Omit "id" to create a new one.');
+        const have = new Set(parseDiagram('erd', cur.code ?? '').tables.filter((t) => t.columns.length).map((t) => t.id));
+        const incoming = parseDiagram('erd', r.code).tables.map((t) => t.id);
+        const fresh = incoming.filter((id) => !have.has(id));
+        // Tables already in the diagram keep their own definition; references to them stay and point at it.
+        let body = r.code;
+        for (const id of incoming.filter((id) => have.has(id))) body = dbDropBlock('erd', body, id);
+        const code = `${(cur.code ?? '').replace(/\s+$/, '')}\n${body}`;
+        const warnings = check('erd', code);
+        const scale = cur.w / (diagramSize(cur).w || 1);
+        const size = diagramSize({ ...cur, code });
+        const canvas = f.canvas.map((e) => (e.id === cur.id ? { ...e, code, w: size.w * scale, h: size.h * scale } : e));
+        const { error } = await db.from('files').update({ canvas }).eq('id', f.id).eq('owner_id', uid);
+        if (error) throw new ToolError(error.message);
+        return { id: f.id, url: link(f.id), added: fresh, skipped: r.skipped, warnings: fmtIssues(warnings) };
+      }
+      const title = (str(a, 'title') ?? 'Imported database').trim() || 'Imported database';
+      const code = `title ${title.replace(/\n/g, ' ')}\n${r.code}`;
+      const warnings = check('erd', code);
+      const size = diagramSize({ diagramType: 'erd', code });
+      const el: CanvasElement = { id: crypto.randomUUID().slice(0, 12), type: 'diagram', x: 0, y: 0, z: 1, ...size, diagramType: 'erd', code, title };
+      const { data, error } = await db.from('files').insert({ owner_id: uid, title, canvas: [el] }).select('id').single();
+      if (error) throw new ToolError(error.message);
+      return { id: data.id, url: link(data.id), tables: r.tables, relations: r.relations, skipped: r.skipped, warnings: fmtIssues(warnings) };
+    },
+  },
 ];
 
 // ---------- JSON-RPC ----------
@@ -248,7 +374,7 @@ async function handle(msg: Rpc, uid: string) {
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER,
-        instructions: 'DevArt draws architecture diagrams from text. Call get_syntax_guide before writing code. Use list_diagrams and get_diagram to read existing diagrams, create_diagram or update_diagram to draw, and render_diagram to check the result.',
+        instructions: 'DevArt draws architecture and database diagrams from text. Call get_syntax_guide before writing code (type erd for relational tables, docdb for document collections). Use list_diagrams and get_diagram to read existing diagrams, create_diagram or update_diagram to draw, and render_diagram to check the result. For databases, export_schema turns a design into SQL, Prisma, Drizzle and more, check_schema reviews it, and import_sql reads CREATE TABLE statements. When a diagram belongs in a Markdown file or document, do not write a Mermaid block: create it with create_diagram and embed: true (or call share_diagram for an existing one) and paste the returned embed.markdown. That shows a live image of the diagram that links to a view-only page with zoom, pan and full screen; later update_diagram calls change the image in place.',
       });
     }
     case 'ping': return ok(msg.id, {});

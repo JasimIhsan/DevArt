@@ -1,13 +1,15 @@
 // Diagram-as-code parser. One line-oriented grammar with a mode for each diagram type.
-import { BORDER_STYLES, BORDER_WIDTHS, NODE_SHAPES, TEXT_ALIGNS, TEXT_VALIGNS, type DiagramIssue, type DiagramType } from './types.ts';
+import { BORDER_STYLES, BORDER_WIDTHS, NODE_SHAPES, SQL_DIALECTS, TEXT_ALIGNS, TEXT_VALIGNS, type Cardinality, type DiagramIssue, type DiagramType } from './types.ts';
+import {
+  cardsFor, formatColumn, opFor, parseColumn, parseTableConstraint, splitCardinality, splitRef,
+  type ErdColumn, type ErdIndex, type ErdRelation, type ErdTable, type Props,
+} from './dbModel.ts';
 
-export type Props = Record<string, string>;
+export type { Props, ErdColumn, ErdIndex, ErdRelation, ErdTable };
+export { formatColumn };
 
 export interface GraphNode { id: string; props: Props; parent?: string; isGroup: boolean; line: number }
 export interface GraphEdge { from: string; to: string; op: string; label?: string; props: Props; line: number }
-export interface ErdColumn { name: string; type: string; attrs: string[] }
-export interface ErdTable { id: string; props: Props; columns: ErdColumn[]; line: number }
-export interface ErdRelation { from: string; fromCol?: string; to: string; toCol?: string; op: string; label?: string; line: number }
 
 export type SeqItem =
   | { kind: 'message'; from: string; to: string; op: string; label?: string; props: Props; line: number }
@@ -26,7 +28,7 @@ export interface ParsedDiagram {
   issues: DiagramIssue[];
 }
 
-const DIRECTIVES = new Set(['title', 'direction', 'colorMode', 'styleMode', 'typeface', 'autoNumber']);
+const DIRECTIVES = new Set(['title', 'direction', 'colorMode', 'styleMode', 'typeface', 'autoNumber', 'dialect', 'badges']);
 // routing: elbow (default) | straight | curved   head: arrow (default) | open | diamond | none
 export const CONNECTION_PROPS = new Set(['color', 'style', 'width', 'wrap', 'routing', 'head']);
 const SEQ_BLOCKS = new Set(['alt', 'opt', 'loop', 'par', 'break', 'else', 'and']);
@@ -162,7 +164,13 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
   const tableIndex = new Map<string, ErdTable>();
   const ensureTable = (id: string, line: number) => {
     let t = tableIndex.get(id);
-    if (!t) { t = { id, props: {}, columns: [], line }; tableIndex.set(id, t); d.tables.push(t); }
+    if (!t) {
+      t = { id, props: {}, columns: [], indexes: [], line };
+      tableIndex.set(id, t);
+      d.tables.push(t);
+      // Tables are also nodes, so selecting, dragging and laying out work the same as in the other diagram types.
+      d.nodes.push({ id, props: t.props, isGroup: false, line });
+    }
     return t;
   };
 
@@ -176,6 +184,14 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
   const groupStack: string[] = [];
   const openLines: number[] = [];
   let table: ErdTable | null = null;
+  /** Names of the embedded objects the current document field is nested in. */
+  const docStack: ErdColumn[] = [];
+  let tablePk: string[] = [];
+  const closeTable = () => {
+    if (table) for (const name of tablePk) { const c = table.columns.find((k) => k.name === name); if (c) { c.pk = true; if (!c.attrs.includes('pk')) c.attrs.push('pk'); } }
+    table = null;
+    tablePk = [];
+  };
   const seqStack: { label?: string; items: SeqItem[] }[][] = [];
   const seqItems = () => (seqStack.length ? seqStack[seqStack.length - 1].at(-1)!.items : d.sequence);
 
@@ -184,17 +200,42 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
     let s = stripComment(raw).trim();
     if (!s) return;
 
-    const dir = /^([A-Za-z]+)\s+(?!\[)(?![<>:{-])(.+)$/.exec(s);
+    const dir = table ? null : /^([A-Za-z]+)\s+(?!\[)(?![<>:{-])(.+)$/.exec(s);
     if (dir && DIRECTIVES.has(dir[1]) && !/[>{]/.test(dir[2])) {
       d.directives[dir[1]] = unquote(dir[2]);
       return;
     }
 
-    if (type === 'erd') {
+    if (type === 'erd' || type === 'docdb') {
+      const docs = type === 'docdb';
       if (table) {
-        if (s === '}') { table = null; openLines.pop(); return; }
-        const [name, ctype, ...attrs] = s.split(/\s+/);
-        table.columns.push({ name: unquote(name), type: ctype ?? '', attrs });
+        if (/^\}\s*(\[\])?$/.test(s)) {
+          const open = docStack.pop();
+          if (open) { if (s.endsWith('[]')) { open.array = true; open.type = 'object[]'; } openLines.pop(); return; }
+          closeTable();
+          openLines.pop();
+          return;
+        }
+        if (s.endsWith('{')) {
+          if (!docs) return err(line, 'Embedded objects need a document database. Use the docdb diagram type');
+          const name = splitNameProps(s.slice(0, -1)).name;
+          if (!name) return err(line, 'Embedded object needs a name');
+          const col = parseColumn(`${JSON.stringify(name)} object`, line, docStack.map((k) => k.name));
+          col.container = true;
+          table.columns.push(col);
+          docStack.push(col);
+          openLines.push(line);
+          return;
+        }
+        const constraint = parseTableConstraint(s);
+        if (constraint) {
+          if (constraint.kind === 'pk') tablePk.push(...constraint.cols);
+          else table.indexes.push({ cols: constraint.cols, unique: constraint.kind === 'unique', line });
+          return;
+        }
+        const col = parseColumn(s, line, docStack.map((k) => k.name));
+        if (table.columns.some((k) => k.path === col.path)) err(line, `Duplicate column "${col.path}" in "${table.id}"`, 'warning');
+        table.columns.push(col);
         return;
       }
       if (s.endsWith('{')) {
@@ -206,19 +247,21 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
       }
       if (s === '}') return err(line, 'Unexpected "}"');
       const [stmt, label] = splitLabel(s);
-      const { parts, ops } = splitOps(stmt);
+      // `A.x 1..1 -- 0..* B.y` names the cardinality of each side; the one-character operators are the shorthand.
+      const explicit = splitCardinality(stmt);
+      const { parts, ops } = explicit ? { parts: [explicit.left, explicit.right], ops: ['--'] } : splitOps(stmt);
       if (!ops.length) {
         const { name, props } = splitNameProps(stmt);
         Object.assign(ensureTable(name, line).props, props);
         return;
       }
       for (let i = 0; i < ops.length; i++) {
-        const [fromT, fromC] = parts[i].split('.');
-        const [toT, toC] = (parts[i + 1] ?? '').split('.');
-        if (!fromT || !toT) { err(line, 'Relationship needs an entity on both sides'); continue; }
-        ensureTable(unquote(fromT), line);
-        ensureTable(unquote(toT), line);
-        d.relations.push({ from: unquote(fromT), fromCol: fromC, to: unquote(toT), toCol: toC, op: ops[i], label, line });
+        const a = splitRef(parts[i]), b = splitRef(parts[i + 1] ?? '');
+        if (!a.table || !b.table) { err(line, 'Relationship needs an entity on both sides'); continue; }
+        ensureTable(a.table, line);
+        ensureTable(b.table, line);
+        const [fromCard, toCard] = explicit ? [explicit.fromCard, explicit.toCard] : cardsFor(ops[i]);
+        d.relations.push({ from: a.table, fromCol: a.col, to: b.table, toCol: b.col, op: explicit ? opFor(fromCard, toCard) : ops[i], fromCard, toCard, label, line });
       }
       return;
     }
@@ -322,6 +365,7 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
     }
   });
 
+  if (type === 'erd' || type === 'docdb') finishDb(d, err);
   if (openLines.length) err(openLines.at(-1)!, 'Block is never closed; missing "}"');
   if (d.directives.direction && !['right', 'down', 'left', 'up'].includes(d.directives.direction)) {
     err(1, `Unknown direction "${d.directives.direction}". Use right, down, left, or up`, 'warning');
@@ -334,6 +378,46 @@ export function parseDiagram(type: DiagramType, code: string): ParsedDiagram {
   }
   if (type === 'architecture' || type === 'flowchart') for (const n of d.nodes) styleIssues(n, err);
   return d;
+}
+
+/** Adds the relationships implied by `->` and `ref(...)`, builds the connection list, and checks the columns named in relations. */
+function finishDb(d: ParsedDiagram, err: (line: number, message: string, severity?: 'error' | 'warning') => void) {
+  const tables = new Map(d.tables.map((t) => [t.id, t]));
+  const docs = d.type === 'docdb';
+  for (const t of d.tables) {
+    for (const c of t.columns) {
+      if (!c.ref || c.container) continue;
+      // A line of its own for the same two columns wins over the shorthand.
+      const ref = c.ref;
+      const same = (r: ErdRelation, table: string, col: string | undefined, otherTable: string, otherCol: string | undefined) =>
+        r.from === table && r.to === otherTable && (r.fromCol ?? col) === col && (r.toCol ?? otherCol) === otherCol;
+      const dup = d.relations.some((r) => !r.implied && (same(r, t.id, c.path, ref.table, ref.col) ||
+        (r.from === ref.table && r.to === t.id && (r.fromCol ?? ref.col) === ref.col && (r.toCol ?? c.path) === c.path)));
+      if (dup) continue;
+      if (!tables.has(c.ref.table)) {
+        const target: ErdTable = { id: c.ref.table, props: {}, columns: [], indexes: [], line: c.line };
+        tables.set(target.id, target);
+        d.tables.push(target);
+        d.nodes.push({ id: target.id, props: target.props, isGroup: false, line: c.line });
+      }
+      const [fromCard, toCard]: [Cardinality, Cardinality] = docs
+        ? (c.array ? ['1..1', '0..*'] : ['0..*', c.notNull || c.pk ? '1..1' : '0..1'])
+        : [c.unique || (c.pk && t.columns.filter((k) => k.pk).length === 1) ? '0..1' : '0..*', c.notNull || c.pk ? '1..1' : '0..1'];
+      // A reference that names no column points at the target's primary key.
+      const targetKey = tables.get(c.ref.table)?.columns.find((k) => k.pk && k.depth === 0) ?? tables.get(c.ref.table)?.columns.find((k) => k.depth === 0 && (k.name === 'id' || k.name === '_id'));
+      d.relations.push({ from: t.id, fromCol: c.path, to: c.ref.table, toCol: c.ref.col ?? targetKey?.path, op: opFor(fromCard, toCard), fromCard, toCard, line: c.line, implied: true });
+    }
+  }
+  d.edges = d.relations.map((r) => ({ from: r.from, to: r.to, op: r.op, label: r.label, props: {}, line: r.line }));
+  for (const r of d.relations) {
+    for (const [tid, col] of [[r.from, r.fromCol], [r.to, r.toCol]] as const) {
+      const t = tables.get(tid);
+      if (col && t && t.columns.length && !t.columns.some((k) => k.path === col || k.name === col)) err(r.line, `"${tid}" has no column "${col}"`, 'warning');
+    }
+  }
+  if (d.directives.dialect && !(SQL_DIALECTS as readonly string[]).includes(d.directives.dialect)) {
+    err(1, `Unknown dialect "${d.directives.dialect}". Use ${SQL_DIALECTS.join(', ')}`, 'warning');
+  }
 }
 
 const isNum = (v: string) => v.trim() !== '' && Number.isFinite(Number(v));
@@ -401,18 +485,66 @@ Valid? > Retry: maybe
 // Style: border: none | thin | medium | thick | <px>   borderStyle: solid | dashed | dotted   borderColor: <colour>   radius: <px>
 //   fill: <colour> | none   opacity: 0-1 or 50%   textColor: <colour>   fontSize: <px>   bold: true   italic: true
 //   align: left | center | right   valign: top | middle | bottom   Colours: named (blue, red, ...) or hex like "#ff0000"`,
-  erd: `// Entity relationship diagram
+  erd: `// Entity relationship diagram (relational database)
+title Shop
+dialect postgres                 // postgres | mysql | sqlite, used by SQL export
+users [icon: user, color: blue, description: "People who can sign in"] {
+  id uuid pk
+  email varchar(255) unique not null
+  created_at timestamptz default now()
+}
+profiles {
+  user_id uuid pk -> users.id    // "-> table.col" also draws the relationship
+  bio text
+}
+orders [icon: card, color: green] {
+  id uuid pk
+  user_id uuid not null
+  total numeric default 0
+  index (user_id)                // also: unique (a, b)   pk (a, b)
+}
+tags {
+  id uuid pk
+  name text unique
+}
+products {
+  id uuid pk
+  title text not null
+}
+orders.user_id > users.id: placed by
+users.id 1..1 -- 0..1 profiles.user_id
+products.id <> tags.id
+// Relationship types: > many-to-one   < one-to-many   - one-to-one   <> many-to-many
+// Or say how many on each side:  A.x 1..1 -- 0..* B.y   (1..1 exactly one, 0..1 zero or one, 1..* one or more, 0..* zero or more)
+// Column flags: pk fk unique index not null null auto default <value> check "<expr>" -> table.col
+// A many-to-many relation becomes a join table in SQL export.`,
+  docdb: `// Document database (MongoDB, Firestore, DynamoDB...)
+title Store
 users [icon: user, color: blue] {
-  id uuid pk
-  email string unique
-  team_id uuid fk
+  _id objectId pk
+  email string unique required
+  address {                      // an embedded object
+    street string
+    city string
+  }
+  roles string[]                 // a list of values
 }
-teams {
-  id uuid pk
-  name string
+orders [icon: card, color: green] {
+  _id objectId pk
+  user ref(users)                // a reference to another collection
+  items {                        // a list of embedded objects
+    sku string
+    qty int
+  }[]
 }
-users.team_id > teams.id: belongs to
-// > many-to-one   < one-to-many   - one-to-one   <> many-to-many`,
+reviews {
+  _id objectId pk
+  author ref(users)
+  order_ids ref(orders)[]        // a list of references
+}
+// ref(x) draws a relationship: a single reference is many-to-one, a list of references is one-to-many.
+// Or write one yourself:  users._id 1..1 -- 0..* orders.user   (also > < - <>)
+// Field flags: pk unique index required default <value>`,
   sequence: `// Sequence diagram
 autoNumber on
 Browser [icon: globe]

@@ -1,6 +1,7 @@
 // Converts the common subset of Mermaid (flowchart/graph, sequenceDiagram, erDiagram) to DevArt diagram code.
 // It is the reverse of toMermaid in ./mermaid.ts. Styling Mermaid can't express in DevArt, and the reverse, is dropped.
-import type { DiagramType } from './types.ts';
+import { isDefaultCards, opFor } from './dbModel.ts';
+import type { Cardinality, DiagramType } from './types.ts';
 
 export interface FromMermaidOptions {
   /** DevArt type to use for a Mermaid flowchart. Defaults to `flowchart`; `architecture` opens in the visual editor. */
@@ -391,6 +392,9 @@ function fromSequence(lines: string[], title: string | undefined) {
 
 const ER_REL = /^("[^"]+"|[\w$-]+)\s+([|}][o|]|\|\||[|}]\|)(--|\.\.)([o|][|{]|\|\|)\s+("[^"]+"|[\w$-]+)\s*(?::\s*(.*))?$/;
 
+const ER_LEFT: Record<string, Cardinality> = { '||': '1..1', '|o': '0..1', '}o': '0..*', '}|': '1..*' };
+const ER_RIGHT: Record<string, Cardinality> = { '||': '1..1', 'o|': '0..1', 'o{': '0..*', '|{': '1..*' };
+
 function fromErd(lines: string[], title: string | undefined) {
   const tables: { name: string; columns: string[] }[] = [];
   const relations: string[] = [];
@@ -419,10 +423,12 @@ function fromErd(lines: string[], title: string | undefined) {
       const [, a, left, , right, b, labelRaw] = rel;
       const [from, to] = [entity(a), entity(b)];
       table(from); table(to);
-      const manyL = left.startsWith('}'), manyR = right.endsWith('{');
-      const op = manyL && manyR ? '<>' : manyL ? '>' : manyR ? '<' : '-';
+      const fromCard = ER_LEFT[left] ?? '0..*', toCard = ER_RIGHT[right] ?? '0..*';
+      const op = opFor(fromCard, toCard);
       const label = labelRaw ? cleanText(labelRaw) : '';
-      relations.push(`${dName(from)} ${op} ${dName(to)}${label ? `: ${dLabel(label)}` : ''}`);
+      // Plain `>`, `<`, `-` and `<>` only mean the default cardinalities; anything else is written out.
+      const link = isDefaultCards(op, fromCard, toCard) ? `${dName(from)} ${op} ${dName(to)}` : `${dName(from)} ${fromCard} -- ${toCard} ${dName(to)}`;
+      relations.push(`${link}${label ? `: ${dLabel(label)}` : ''}`);
       continue;
     }
     if (/^("[^"]+"|[\w$-]+)$/.test(s)) table(entity(s));

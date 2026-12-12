@@ -4,8 +4,9 @@ import dagre from '@dagrejs/dagre';
 import { iconPath } from './icons.ts';
 import { parseDiagram, type GraphEdge, type ParsedDiagram, type Props, type SeqItem } from './dsl.ts';
 import { placeLabels, routeEdges, routeEnds, routePath, translateRoute, trimRoute, type Direction, type Outline, type Route, type RouteNode, type Routing } from './route.ts';
-import { BORDER_STYLES, BORDER_WIDTHS, TEXT_ALIGNS, TEXT_VALIGNS } from './types.ts';
-import type { CanvasElement, DiagramIssue, DiagramType, Point, PresetStyle, ShapeKind, Theme } from './types.ts';
+import { displayAttrs, isMany, isRequired, relationKind, type ErdColumn, type ErdRelation, type ErdTable } from './dbModel.ts';
+import { BORDER_STYLES, BORDER_WIDTHS, isDbType, RELATION_BADGE, TEXT_ALIGNS, TEXT_VALIGNS } from './types.ts';
+import type { Cardinality, CanvasElement, DiagramIssue, DiagramType, Point, PresetStyle, ShapeKind, Theme } from './types.ts';
 
 export const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -443,6 +444,10 @@ function layoutGraph(d: ParsedDiagram, c: Ctx, sized: (id: string, props: Props)
 /** Where a graph diagram's parts land, for editors that need to place things on top of it. */
 export function graphLayout(type: DiagramType, code: string, nodeOffsets?: Record<string, Point>) {
   const d = parseDiagram(type, code);
+  if (isDbType(type)) {
+    const L = layoutGraph(dbGraph(d), makeCtx(d, { nodeOffsets }), dbSized(d));
+    return { boxes: L.boxes, dx: L.dx, dy: L.dy, titleY: d.directives.title ? 30 : 0 };
+  }
   const L = layoutGraph(d, makeCtx(d, { nodeOffsets }), (id, props) => nodeSize(id, props, type));
   return { boxes: L.boxes, dx: L.dx, dy: L.dy, titleY: d.directives.title ? 30 : 0 };
 }
@@ -535,64 +540,126 @@ function renderGraph(d: ParsedDiagram, c: Ctx): { body: string; width: number; h
   return { body: out, width: L.width, height: L.height };
 }
 
-// ---- ERD ----
+// ---- database designs (ERD and document databases) ----
 
-function renderErd(d: ParsedDiagram, c: Ctx) {
-  const ROW = 24, HEAD = 34;
-  const graph: ParsedDiagram = {
+const DB_ROW = 24, DB_HEAD = 34, DB_INDENT = 14, LOOP_W = 56;
+
+/** A table's size: wide enough for its longest column, tall enough for every row. */
+function dbSize(t: ErdTable, docs: boolean) {
+  const rowW = (col: ErdColumn) => textWidth(col.name, 12) + col.depth * DB_INDENT + textWidth([col.type, ...displayAttrs(col, docs)].join(' '), 11) + 56;
+  const w = Math.max(textWidth(t.props.label ?? t.id, 14) + 60, ...t.columns.map(rowW), 170);
+  return { w, h: DB_HEAD + Math.max(1, t.columns.length) * DB_ROW + 4 };
+}
+
+/** The graph the layout runs on: one node per table, and an edge per relationship between two different tables. */
+function dbGraph(d: ParsedDiagram): ParsedDiagram {
+  return {
     ...d,
     nodes: d.tables.map((t) => ({ id: t.id, props: t.props, isGroup: false, line: t.line })),
     edges: d.relations.map((r) => ({ from: r.from, to: r.to, op: '-', label: r.label, props: {}, line: r.line })),
   };
-  const size = new Map<string, { w: number; h: number }>();
-  for (const t of d.tables) {
-    const w = Math.max(textWidth(t.id, 14) + 60, ...t.columns.map((col) => textWidth(`${col.name} ${col.type} ${col.attrs.join(' ')}`, 12) + 44), 170);
-    size.set(t.id, { w, h: HEAD + Math.max(1, t.columns.length) * ROW + 4 });
-  }
-  const L = layoutGraph(graph, c, (id) => size.get(id)!);
+}
+const dbSized = (d: ParsedDiagram) => {
+  const size = new Map(d.tables.map((t) => [t.id, dbSize(t, d.type === 'docdb')]));
+  return (id: string) => size.get(id) ?? { w: 170, h: 60 };
+};
+
+const columnIndex = (t: ErdTable | undefined, col: string | undefined) => (col && t ? t.columns.findIndex((k) => k.path === col || k.name === col) : -1);
+
+/** Which end of a relationship holds the foreign key, for deciding whether the line is identifying. */
+function foreignKeyEnd(d: ParsedDiagram, r: ErdRelation): ErdColumn | undefined {
+  const col = (table: string, name?: string) => { const t = d.tables.find((k) => k.id === table); return t?.columns[columnIndex(t, name)]; };
+  const a = col(r.from, r.fromCol), b = col(r.to, r.toCol);
+  if (a?.ref || a?.fk) return a;
+  if (b?.ref || b?.fk) return b;
+  return isMany(r.fromCard) && !isMany(r.toCard) ? a : !isMany(r.fromCard) && isMany(r.toCard) ? b : a;
+}
+
+function renderDb(d: ParsedDiagram, c: Ctx) {
+  const L = layoutGraph(dbGraph(d), c, dbSized(d));
+  const showBadges = d.directives.badges !== 'off';
+  const stroke = esc(c.p.line);
   let out = '';
-  // Each end of a relationship anchors on its column row and picks a side by relative position.
-  const anchor = (table: string, col: string | undefined, other: Box) => {
+  let extra = 0;
+
+  /** Where a relationship meets a table: on the column's row, on the side facing the other table. */
+  const anchor = (table: string, col: string | undefined, other: Box | null) => {
     const b = L.boxes.get(table)!;
-    const t = d.tables.find((k) => k.id === table)!;
-    const i = col ? t.columns.findIndex((k) => k.name === col) : -1;
-    const y = i >= 0 ? b.y + HEAD + i * ROW + ROW / 2 : b.y + b.h / 2;
-    const right = other.x + other.w / 2 > b.x + b.w / 2;
+    const t = d.tables.find((k) => k.id === table);
+    // A relationship that names no column meets the table at its primary key.
+    const i = col ? columnIndex(t, col) : (t?.columns.findIndex((k) => k.pk) ?? -1);
+    const y = i >= 0 ? b.y + DB_HEAD + i * DB_ROW + DB_ROW / 2 : b.y + b.h / 2;
+    const right = other ? other.x + other.w / 2 > b.x + b.w / 2 : true;
     return { x: right ? b.x + b.w : b.x, y, dir: right ? 1 : -1 };
   };
-  const crowsFoot = (a: { x: number; y: number; dir: number }, many: boolean, stroke: string) => {
-    const s = esc(stroke);
-    if (many) return `<path d="M${n(a.x + a.dir * 12)} ${n(a.y)}L${n(a.x)} ${n(a.y - 6)}M${n(a.x + a.dir * 12)} ${n(a.y)}L${n(a.x)} ${n(a.y + 6)}" stroke="${s}" fill="none" stroke-width="1.3"/>`;
-    return `<path d="M${n(a.x + a.dir * 8)} ${n(a.y - 6)}V${n(a.y + 6)}" stroke="${s}" fill="none" stroke-width="1.3"/>`;
-  };
-  for (const r of d.relations) {
-    const A = L.boxes.get(r.from), B = L.boxes.get(r.to);
-    if (!A || !B) continue;
-    const a = anchor(r.from, r.fromCol, B), b = anchor(r.to, r.toCol, A);
-    const k = Math.max(30, Math.abs(a.x - b.x) / 2);
-    out += `<path d="M${n(a.x)} ${n(a.y)}C${n(a.x + a.dir * k)} ${n(a.y)} ${n(b.x + b.dir * k)} ${n(b.y)} ${n(b.x)} ${n(b.y)}" fill="none" stroke="${esc(c.p.line)}" stroke-width="1.3"/>`;
-    out += crowsFoot(a, r.op === '>' || r.op === '<>', c.p.line) + crowsFoot(b, r.op === '<' || r.op === '<>', c.p.line);
-    if (r.label) {
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, w = textWidth(r.label, 11) + 10;
-      out += `<rect x="${n(mx - w / 2)}" y="${n(my - 9)}" width="${n(w)}" height="18" rx="3" fill="${esc(c.p.bg)}"/>` + svgText([r.label], mx, my, 11, c.p.muted);
+  /** Crow's foot notation: a foot for many, a bar for one, and a bar or a ring for required or optional. */
+  const marker = (a: { x: number; y: number; dir: number }, card: Cardinality) => {
+    const X = (k: number) => n(a.x + a.dir * k);
+    const bar = (k: number) => `M${X(k)} ${n(a.y - 6)}V${n(a.y + 6)}`;
+    const ring = (k: number) => `<circle cx="${X(k)}" cy="${n(a.y)}" r="4" fill="${esc(c.p.bg)}" stroke="${stroke}" stroke-width="1.3"/>`;
+    const path = (dd: string) => `<path d="${dd}" fill="none" stroke="${stroke}" stroke-width="1.3"/>`;
+    if (isMany(card)) {
+      const foot = `M${X(12)} ${n(a.y)}L${X(0)} ${n(a.y - 6)}M${X(12)} ${n(a.y)}L${X(0)} ${n(a.y)}M${X(12)} ${n(a.y)}L${X(0)} ${n(a.y + 6)}`;
+      return isRequired(card) ? path(foot + bar(16)) : path(foot) + ring(19);
     }
-  }
+    return isRequired(card) ? path(bar(8) + bar(13)) : path(bar(8)) + ring(18);
+  };
+
+  d.relations.forEach((r, i) => {
+    const A = L.boxes.get(r.from), B = L.boxes.get(r.to);
+    if (!A || !B) return;
+    const identifying = foreignKeyEnd(d, r)?.pk === true;
+    const dash = identifying || (isMany(r.fromCard) && isMany(r.toCard)) || foreignKeyEnd(d, r) === undefined ? '' : ' stroke-dasharray="6 4"';
+    let a: ReturnType<typeof anchor>, b: ReturnType<typeof anchor>, curve: string, mid: Point;
+    if (r.from === r.to) {
+      a = anchor(r.from, r.fromCol, null);
+      b = anchor(r.to, r.toCol, null);
+      if (Math.abs(a.y - b.y) < 8) b = { ...b, y: Math.min(A.y + A.h - 8, a.y + DB_ROW) };
+      if (Math.abs(a.y - b.y) < 8) a = { ...a, y: Math.max(A.y + DB_HEAD / 2, a.y - DB_ROW) };
+      curve = `M${n(a.x)} ${n(a.y)}C${n(a.x + LOOP_W)} ${n(a.y)} ${n(b.x + LOOP_W)} ${n(b.y)} ${n(b.x)} ${n(b.y)}`;
+      mid = { x: a.x + LOOP_W * 0.75 + 8, y: (a.y + b.y) / 2 };
+      extra = LOOP_W + 40;
+    } else {
+      a = anchor(r.from, r.fromCol, B);
+      b = anchor(r.to, r.toCol, A);
+      const k = Math.max(30, Math.abs(a.x - b.x) / 2);
+      curve = `M${n(a.x)} ${n(a.y)}C${n(a.x + a.dir * k)} ${n(a.y)} ${n(b.x + b.dir * k)} ${n(b.y)} ${n(b.x)} ${n(b.y)}`;
+      mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    }
+    let g = `<path d="${curve}" fill="none" stroke="transparent" stroke-width="14"/><path d="${curve}" fill="none" stroke="${stroke}" stroke-width="1.3"${dash}/>`;
+    g += marker(a, r.fromCard) + marker(b, r.toCard);
+    const kind = relationKind(r.fromCard, r.toCard);
+    const pill = (text: string, y: number, strong: boolean) => {
+      const w = textWidth(text, strong ? 10 : 11) + 10;
+      return `<rect x="${n(mid.x - w / 2)}" y="${n(y - 8)}" width="${n(w)}" height="16" rx="${strong ? 8 : 3}" fill="${esc(c.p.bg)}"${strong ? ` stroke="${esc(c.p.line)}" stroke-opacity="0.5"` : ''}/>` +
+        svgText([text], mid.x, y, strong ? 10 : 11, strong ? c.p.fg : c.p.muted, 'middle', strong ? 'font-weight="600"' : '');
+    };
+    if (r.label) g += pill(r.label, mid.y - (showBadges ? 10 : 0), false);
+    if (showBadges) g += pill(RELATION_BADGE[kind], mid.y + (r.label ? 9 : 0), true);
+    out += `<g data-edge="${i}"><title>${esc(`${r.from}${r.fromCol ? `.${r.fromCol}` : ''} to ${r.to}${r.toCol ? `.${r.toCol}` : ''}: ${kind}`)}</title>${g}</g>`;
+  });
+
   for (const t of d.tables) {
     const b = L.boxes.get(t.id);
     if (!b) continue;
     const col = color(t.props.color, c.preset) ?? c.p.muted;
     let g = `<rect x="${n(b.x)}" y="${n(b.y)}" width="${n(b.w)}" height="${n(b.h)}" rx="6" fill="${esc(c.p.surface)}" stroke="${esc(col)}" stroke-width="1.3"/>`;
-    g += `<path d="M${n(b.x)} ${n(b.y + HEAD)}H${n(b.x + b.w)}" stroke="${esc(col)}" stroke-opacity="0.6"/>`;
+    g += `<path d="M${n(b.x)} ${n(b.y + DB_HEAD)}H${n(b.x + b.w)}" stroke="${esc(col)}" stroke-opacity="0.6"/>`;
     const icon = iconSvg(t.props.icon, b.x + 9, b.y + 8, 18, col);
-    g += icon + svgText([t.props.label ?? t.id], b.x + (icon ? 33 : 12), b.y + HEAD / 2, 14, c.p.fg, 'start', 'font-weight="600"');
+    g += `<rect data-head x="${n(b.x)}" y="${n(b.y)}" width="${n(b.w)}" height="${DB_HEAD}" fill="transparent"/>`;
+    g += icon + svgText([t.props.label ?? t.id], b.x + (icon ? 33 : 12), b.y + DB_HEAD / 2, 14, c.p.fg, 'start', 'font-weight="600"');
     t.columns.forEach((cl, i) => {
-      const y = b.y + HEAD + i * ROW + ROW / 2;
-      g += svgText([cl.name], b.x + 12, y, 12, c.p.fg, 'start', cl.attrs.includes('pk') ? 'font-weight="700"' : '');
-      g += svgText([[cl.type, ...cl.attrs].filter(Boolean).join(' ')], b.x + b.w - 12, y, 11, c.p.muted, 'end');
+      const y = b.y + DB_HEAD + i * DB_ROW + DB_ROW / 2;
+      const x = b.x + 12 + cl.depth * DB_INDENT;
+      g += `<rect data-col="${esc(cl.path)}" x="${n(b.x)}" y="${n(y - DB_ROW / 2)}" width="${n(b.w)}" height="${DB_ROW}" fill="transparent"/>`;
+      if (cl.depth) g += `<path d="M${n(x - 8)} ${n(y - DB_ROW / 2)}V${n(y)}H${n(x - 3)}" fill="none" stroke="${esc(c.p.muted)}" stroke-opacity="0.5"/>`;
+      g += svgText([cl.name], x, y, 12, c.p.fg, 'start', cl.pk ? 'font-weight="700"' : cl.container ? 'font-style="italic"' : '');
+      g += svgText([[cl.type, ...displayAttrs(cl, d.type === 'docdb')].filter(Boolean).join(' ')], b.x + b.w - 12, y, 11, c.p.muted, 'end');
     });
-    out += `<g data-node="${esc(t.id)}" ${shadowAttr(c)}>${g}</g>`;
+    const tip = t.props.description ? `<title>${esc(t.props.description)}</title>` : '';
+    out += `<g data-node="${esc(t.id)}" ${shadowAttr(c)}>${tip}${g}</g>`;
   }
-  return { body: out, width: L.width, height: L.height };
+  return { body: out, width: L.width + extra, height: L.height };
 }
 
 // ---- sequence ----
@@ -821,7 +888,7 @@ export function renderDiagram(type: DiagramType, code: string, opts: RenderOpts 
   const issues = [...d.issues, ...presetIssues(d, opts.preset)];
   let r: { body: string; width: number; height: number };
   try {
-    r = type === 'sequence' ? renderSequence(d, c) : type === 'erd' ? renderErd(d, c) : type === 'bpmn' ? renderBpmn(d, c) : renderGraph(d, c);
+    r = type === 'sequence' ? renderSequence(d, c) : isDbType(type) ? renderDb(d, c) : type === 'bpmn' ? renderBpmn(d, c) : renderGraph(d, c);
   } catch (e) {
     issues.push({ line: 1, severity: 'error', message: `Layout failed: ${(e as Error).message}` });
     r = { body: '', width: 300, height: 80 };

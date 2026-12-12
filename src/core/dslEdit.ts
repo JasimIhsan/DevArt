@@ -1,13 +1,14 @@
 // Visual edits to diagram code. Each function takes code and returns new code, leaving untouched lines
 // (and their comments) exactly as written, so manual and code edits stay interchangeable.
 import { parseDiagram, splitCommas, splitLabel, splitNameProps, splitOps, stripComment, CONNECTION_PROPS, type ParsedDiagram, type Props } from './dsl.ts';
+import { dbAddRelation, dbAddTable, dbRemoveRelation, dbRemoveTable, dbReverseRelation, dbSetTableProps, dbUpdateRelation } from './erdEdit.ts';
 import { diagramSize, graphLayout } from './render.ts';
-import type { CanvasElement, DiagramType, Point } from './types.ts';
+import { isDbType, type CanvasElement, type DiagramType, type Point } from './types.ts';
 
 /** Diagram types that share the node-and-connection grammar these edits understand. */
-export const VISUAL_TYPES: DiagramType[] = ['architecture', 'flowchart', 'bpmn'];
+export const VISUAL_TYPES: DiagramType[] = ['architecture', 'flowchart', 'bpmn', 'erd', 'docdb'];
 /** Types whose automatic layout honours dragged positions. */
-export const DRAGGABLE_TYPES: DiagramType[] = ['architecture', 'flowchart'];
+export const DRAGGABLE_TYPES: DiagramType[] = ['architecture', 'flowchart', 'erd', 'docdb'];
 
 export const EDGE_OPS = ['>', '<>', '-->', '-'] as const;
 
@@ -76,6 +77,7 @@ export function propText(v: PropValue): string | undefined {
 
 /** Sets or clears node properties, style ones included (`{ border: 'thick', bold: true, fontSize: 14, fill: undefined }`). */
 export function setNodeProps(type: DiagramType, code: string, id: string, patch: Record<string, PropValue>) {
+  if (isDbType(type)) return dbSetTableProps(type, code, id, patch);
   const d = parseDiagram(type, code);
   const node = d.nodes.find((n) => n.id === id);
   if (!node) return code;
@@ -129,6 +131,7 @@ export function uniqueName(type: DiagramType, code: string, base: string) {
 
 /** Adds a node or empty group, at the end of `parent` or of the diagram. Returns the code and the new id. */
 export function addNode(type: DiagramType, code: string, base: string, opts: { group?: boolean; parent?: string; props?: Props } = {}) {
+  if (isDbType(type)) return dbAddTable(type, code, base, opts.props);
   const id = uniqueName(type, code, base);
   const lines = code.split(/\r?\n/);
   while (lines.length && !lines.at(-1)!.trim()) lines.pop();
@@ -144,6 +147,7 @@ export function addNode(type: DiagramType, code: string, base: string, opts: { g
 
 /** Deletes a node, or a group with everything in it, along with connections that touched them. */
 export function removeNode(type: DiagramType, code: string, id: string) {
+  if (isDbType(type)) return dbRemoveTable(type, code, id);
   const d = parseDiagram(type, code);
   const doomed = descendants(d, id);
   const lines = code.split(/\r?\n/);
@@ -169,6 +173,7 @@ export function removeNode(type: DiagramType, code: string, id: string) {
 
 /** Moves a node into a group, or to the top level. Connections that name it move to the end, so they can't hold it in place. */
 export function moveNode(type: DiagramType, code: string, id: string, parent: string | undefined) {
+  if (isDbType(type)) return null;
   const d = parseDiagram(type, code);
   const node = d.nodes.find((n) => n.id === id);
   if (!node || node.isGroup) return null;
@@ -202,7 +207,8 @@ export function moveNode(type: DiagramType, code: string, id: string, parent: st
   return parseDiagram(type, next).nodes.find((n) => n.id === id)?.parent === parent ? next : null;
 }
 
-export function addEdge(code: string, from: string, to: string, label?: string) {
+export function addEdge(code: string, from: string, to: string, label?: string, type?: DiagramType) {
+  if (isDbType(type)) return dbAddRelation(type!, code, { from, to, label }).code;
   const trimmed = code.replace(/\s+$/, '');
   return `${trimmed}${trimmed ? '\n' : ''}${formatEdge({ from, to, op: '>', label, props: {} })}`;
 }
@@ -218,11 +224,12 @@ function changeEdge(type: DiagramType, code: string, index: number, change: (e: 
 }
 
 export const updateEdge = (type: DiagramType, code: string, index: number, patch: { label?: string; op?: string; props?: Props }) =>
-  changeEdge(type, code, index, (e) => ({ ...e, ...patch }));
+  isDbType(type) ? dbUpdateRelation(type, code, index, { label: patch.label }).code : changeEdge(type, code, index, (e) => ({ ...e, ...patch }));
 /** Points a connection the other way, keeping its label and style. */
 export const reverseEdge = (type: DiagramType, code: string, index: number) =>
-  changeEdge(type, code, index, (e) => ({ ...e, from: e.to, to: e.from }));
-export const removeEdge = (type: DiagramType, code: string, index: number) => changeEdge(type, code, index, () => null);
+  isDbType(type) ? dbReverseRelation(type, code, index).code : changeEdge(type, code, index, (e) => ({ ...e, from: e.to, to: e.from }));
+export const removeEdge = (type: DiagramType, code: string, index: number) =>
+  isDbType(type) ? dbRemoveRelation(type, code, index) : changeEdge(type, code, index, () => null);
 
 type LaidOut = Pick<CanvasElement, 'x' | 'y' | 'w' | 'h' | 'diagramType' | 'code' | 'nodeOffsets'>;
 const scaleOf = (el: LaidOut) => el.w / (diagramSize(el).w || 1) || 1;

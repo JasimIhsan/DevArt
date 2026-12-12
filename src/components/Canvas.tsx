@@ -3,7 +3,8 @@ import * as Y from 'yjs';
 import { diagramSize, elementBounds, graphLayout, insideFrame, renderElement, resolveArrowPoints } from '../core/render.ts';
 import { addEdge, addNode, DRAGGABLE_TYPES, moveNode, relayout, removeEdge, removeNode, setNodeProps, VISUAL_TYPES, withOffsets } from '../core/dslEdit.ts';
 import { parseDiagram } from '../core/dsl.ts';
-import type { CanvasElement, DiagramSelection, DiagramType, Point, Theme } from '../core/types.ts';
+import { dbAddColumn, dbConnect, dbDuplicateTable, dbSetTableProps, dbUpdateColumn, keyColumnOf } from '../core/erdEdit.ts';
+import { isDbType, type CanvasElement, type DiagramSelection, type DiagramType, type Point, type Theme } from '../core/types.ts';
 import { applyVisualEdit } from './DiagramPanel.tsx';
 import { toast } from '../lib/ui.ts';
 import { Icon } from './ui.tsx';
@@ -14,6 +15,12 @@ import { alignDeltas, distributeDeltas, guidesFor, snapToGuides, unionBox, type 
 import { ShortcutsHelp } from './ShortcutsHelp.tsx';
 import { StyleBar } from './StyleBar.tsx';
 import { registerUndo } from './controls.tsx';
+import { ComboInput } from './ComboInput.tsx';
+import { typeGroups } from '../core/dbTypes.ts';
+
+/** A table's name, or a column's name or type, being edited in place on a database diagram. */
+interface CellEdit { diagramId: string; table: string; col?: string; field: 'table' | 'name' | 'type' }
+interface ScreenBox { left: number; top: number; width: number; height: number }
 
 /** 'shape' means a shape is armed: the next click on the canvas places it. */
 type Tool = 'select' | 'move' | 'connect' | 'shape' | 'line' | 'arrow';
@@ -26,6 +33,12 @@ const COMPONENTS: { name: string; icon: string }[] = [
   { name: 'LLM', icon: 'cpu' }, { name: 'Cloud', icon: 'cloud' },
 ];
 const GROUP = 'Group';
+/** Insert items that add a table or collection to a database design. */
+const DB_PREFIX = 'db:';
+const DB_ITEMS = [
+  { id: 'db:table', type: 'erd' as DiagramType, name: 'table', label: 'Table', note: 'A relational table with columns', icon: 'database' },
+  { id: 'db:collection', type: 'docdb' as DiagramType, name: 'collection', label: 'Collection', note: 'A document collection with nested fields', icon: 'folder' },
+];
 const CATEGORIES: [string, string[]][] = [
   ['Clients', ['Client', 'User']],
   ['Compute', ['Service', 'API Gateway', 'Load Balancer', 'Function', 'Container', 'LLM']],
@@ -79,6 +92,8 @@ interface Props {
   /** Hide UI: the tool rail, library, zoom bar and minimap step aside for a clean view. */
   uiHidden?: boolean;
   onToggleUi?: () => void;
+  /** View only: the canvas can be panned and zoomed, but nothing can be selected or changed. */
+  readOnly?: boolean;
 }
 
 export function Canvas(p: Props) {
@@ -104,7 +119,7 @@ export function Canvas(p: Props) {
   const [tool, setTool] = useState<Tool>('select');
   const [spaceHeld, setSpaceHeld] = useState(false);
   // Holding Space switches to the Move tool until it is released.
-  const activeTool: Tool = spaceHeld ? 'move' : tool;
+  const activeTool: Tool = p.readOnly || spaceHeld ? 'move' : tool;
   const [armed, setArmed] = useState<ShapeName | null>(null);
   const armedShape = activeTool === 'shape' ? SHAPES.find((s) => s.shape === armed) : undefined;
   // The Insert popover opens over the canvas, and closes again after an item is picked or dragged out.
@@ -138,6 +153,16 @@ export function Canvas(p: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [partBox, setPartBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const [renaming, setRenaming] = useState(false);
+  // Database designs edit names and types right on the table.
+  const [cellEdit, setCellEdit] = useState<CellEdit | null>(null);
+  const [cellBox, setCellBox] = useState<(ScreenBox & { size: number }) | null>(null);
+  const [colBox, setColBox] = useState<ScreenBox | null>(null);
+  // A selected relationship outlines the two columns it joins.
+  const [edgeBoxes, setEdgeBoxes] = useState<ScreenBox[]>([]);
+  // While dragging a connection: the column it would land on, and what it would do.
+  const [connectInfo, setConnectInfo] = useState<{ box: ScreenBox | null; hint: string; x: number; y: number } | null>(null);
+  const cellDone = useRef(false);
+  const startCellEdit = (edit: CellEdit) => { cellDone.current = false; setCellEdit(edit); };
   const [panning, setPanning] = useState(false);
   const [connecting, setConnecting] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const spaceDown = useRef(false);
@@ -278,8 +303,14 @@ export function Canvas(p: Props) {
   // ---- adding components ----
   const targetDiagram = () => {
     const chosen = p.selected ? yEls.get(p.selected) : undefined;
-    const canHold = (e?: CanvasElement) => e?.type === 'diagram' && DRAGGABLE_TYPES.includes(e.diagramType ?? 'architecture');
+    const canHold = (e?: CanvasElement) => e?.type === 'diagram' && DRAGGABLE_TYPES.includes(e.diagramType ?? 'architecture') && !isDbType(e.diagramType);
     return canHold(chosen) ? chosen! : [...yEls.values()].find((e) => canHold(e));
+  };
+  /** The database diagram of this type a new table goes into: the selected one, else the first, else none yet. */
+  const dbTargetDiagram = (type: DiagramType) => {
+    const chosen = p.selected ? yEls.get(p.selected) : undefined;
+    const fits = (e?: CanvasElement) => e?.type === 'diagram' && e.diagramType === type;
+    return fits(chosen) ? chosen! : [...yEls.values()].find((e) => fits(e));
   };
   /** The clear spot in view closest to the middle, so repeated clicks don't stack components or land out of sight. */
   const freeSpot = (el: CanvasElement | undefined): Point => {
@@ -296,7 +327,32 @@ export function Canvas(p: Props) {
     return open[0] ?? home;
   };
   /** `name` is a component name, GROUP, or `shape:<name>` for a plain shape. */
+  const addDbTable = (id: string, at?: Point) => {
+    const item = DB_ITEMS.find((i) => i.id === id);
+    if (!item) return;
+    undo.stopCapturing();
+    let added = '', diagramId = '';
+    p.doc.transact(() => {
+      const existing = dbTargetDiagram(item.type);
+      const spot = at ? { x: snapV(at.x), y: snapV(at.y) } : freeSpot(existing);
+      const el = existing ?? (() => {
+        const size = diagramSize({ diagramType: item.type, code: '' });
+        const fresh: CanvasElement = { id: uid(), type: 'diagram', diagramType: item.type, code: '', title: item.type === 'erd' ? 'Database' : 'Document database', x: spot.x - 28, y: spot.y - 28, z: 1, ...size };
+        yEls.set(fresh.id, fresh);
+        return fresh;
+      })();
+      const r = addNode(item.type, el.code ?? '', item.name);
+      applyVisualEdit(p.doc, el.id, r.code, { id: r.id, ...spot });
+      added = r.id;
+      diagramId = el.id;
+    });
+    undo.stopCapturing();
+    select([diagramId]);
+    p.onDiagramSelection({ diagramId, kind: 'node', id: added });
+    host.current?.focus({ preventScroll: true });
+  };
   const addComponent = (name: string, at?: Point) => {
+    if (name.startsWith(DB_PREFIX)) return addDbTable(name, at);
     const spec = COMPONENTS.find((c) => c.name === name);
     const shape = shapeOf(name);
     undo.stopCapturing();
@@ -420,7 +476,7 @@ export function Canvas(p: Props) {
       const keep = draggable && current.length > 1 && current.includes(nodeId);
       select([diagramId]);
       setMulti(keep ? { diagramId, ids: current } : null);
-      p.onDiagramSelection({ diagramId, kind: 'node', id: nodeId });
+      p.onDiagramSelection({ diagramId, kind: 'node', id: nodeId, col: isDbType(el!.diagramType) ? columnAt(e.clientX, e.clientY) : undefined });
       if (draggable) startNodeDrag(e, diagramId, nodeId, pt, keep ? current : [nodeId], keep ? () => setMulti(null) : undefined);
       return;
     }
@@ -618,6 +674,23 @@ export function Canvas(p: Props) {
     const id = (e.target as Element).closest('[data-id]')?.getAttribute('data-id');
     const el = id ? yEls.get(id) : undefined;
     if (!el) return;
+    // On a database design, a double-click edits what is under the pointer: the title, a column's name, or its type.
+    if (el.type === 'diagram' && isDbType(el.diagramType)) {
+      const hit = document.elementsFromPoint(e.clientX, e.clientY);
+      // The point hits shapes inside the table's group, not the group itself, so the table is found through them.
+      const node = hit.map((n) => n.closest('[data-node]')).find(Boolean);
+      if (!node) return;
+      const table = node.getAttribute('data-node')!;
+      const rowEl = hit.find((n) => n.hasAttribute('data-col'));
+      const col = rowEl?.getAttribute('data-col') ?? undefined;
+      const container = !!col && !!parseDiagram(el.diagramType!, el.code ?? '').tables.find((t) => t.id === table)?.columns.find((c) => c.path === col)?.container;
+      const rr = rowEl?.getBoundingClientRect();
+      const field = !rr ? 'table' : container || e.clientX - rr.left < rr.width * 0.5 ? 'name' : 'type';
+      select([id!]);
+      p.onDiagramSelection({ diagramId: id!, kind: 'node', id: table, col });
+      startCellEdit({ diagramId: id!, table, col, field });
+      return;
+    }
     if (el.type === 'diagram' && sel?.diagramId === id && sel?.kind === 'node') { setRenaming(true); return; }
     if (TEXT_TYPES.includes(el.type)) { select([el.id]); setEditing(el.id); }
   };
@@ -653,13 +726,24 @@ export function Canvas(p: Props) {
     if (mod && e.key === '0') { e.preventDefault(); fit(); return; }
     if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomAt(1.2); return; }
     if (mod && e.key === '-') { e.preventDefault(); zoomAt(1 / 1.2); return; }
+    if (p.readOnly) {
+      if (!mod && !e.altKey && (e.key === '+' || e.key === '=')) { e.preventDefault(); zoomAt(1.2); }
+      else if (!mod && !e.altKey && e.key === '-') { e.preventDefault(); zoomAt(1 / 1.2); }
+      return;
+    }
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) undo.redo(); else undo.undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); undo.redo(); return; }
     if (e.key === 'Delete' || e.key === 'Backspace') { if (sel) deleteSelectedPart(); else removeSelected(); return; }
     if (e.key === 'Escape' && insertOpen) { closeInsert(); return; }
     if (e.key === '/' && !mod && !e.altKey) { e.preventDefault(); toggleInsert(); return; }
     if (e.key === 'Escape') { if (tool !== 'select') setTool('select'); else if (sel) p.onDiagramSelection(null); else select([]); return; }
-    if (sel?.kind === 'node' && e.key === 'Enter') { e.preventDefault(); setRenaming(true); return; }
+    if (sel?.kind === 'node' && (e.key === 'Enter' || e.key === 'F2')) {
+      e.preventDefault();
+      const dbEl = yEls.get(sel.diagramId);
+      if (dbEl && isDbType(dbEl.diagramType)) startCellEdit({ diagramId: sel.diagramId, table: sel.id, col: sel.col, field: sel.col ? 'name' : 'table' });
+      else setRenaming(true);
+      return;
+    }
     if (e.key === 'Enter' && selection.size === 1) { const id = [...selection][0]; if (TEXT_TYPES.includes(yEls.get(id)?.type ?? '')) { e.preventDefault(); setEditing(id); } return; }
     if (!mod && e.key.toLowerCase() === 'v') setTool('select');
     if (!mod && e.key.toLowerCase() === 'm') setTool('move');
@@ -702,13 +786,105 @@ export function Canvas(p: Props) {
     const target = sel && partElement(sel);
     if (!target) {
       setPartBox(null);
+      setColBox(null);
+      setEdgeBoxes([]);
       // The part can vanish through undo, a code edit, or another window.
       if (sel) p.onDiagramSelection(null);
       return;
     }
     const r = target.getBoundingClientRect(), h = host.current!.getBoundingClientRect();
     setPartBox({ left: r.left - h.left, top: r.top - h.top, width: r.width, height: r.height });
+    // The column picked inside a selected table gets its own outline.
+    const row = sel?.col ? [...target.querySelectorAll('[data-col]')].find((n) => n.getAttribute('data-col') === sel.col) : undefined;
+    const rr = row?.getBoundingClientRect();
+    setColBox(rr ? { left: rr.left - h.left, top: rr.top - h.top, width: rr.width, height: rr.height } : null);
+    // A relationship outlines its two columns.
+    const boxes: ScreenBox[] = [];
+    const diagram = sel?.kind === 'edge' ? yEls.get(sel.diagramId) : undefined;
+    if (sel?.kind === 'edge' && diagram && isDbType(diagram.diagramType)) {
+      const rel = parseDiagram(diagram.diagramType!, diagram.code ?? '').relations[Number(sel.id)];
+      const root = target.closest('[data-id]');
+      for (const [table, col] of [[rel?.from, rel?.fromCol], [rel?.to, rel?.toCol]] as const) {
+        const node = col ? [...(root?.querySelectorAll('[data-node]') ?? [])].find((n) => n.getAttribute('data-node') === table) : undefined;
+        const row = col ? [...(node?.querySelectorAll('[data-col]') ?? [])].find((n) => n.getAttribute('data-col') === col) : undefined;
+        const b = row?.getBoundingClientRect();
+        if (b) boxes.push({ left: b.left - h.left, top: b.top - h.top, width: b.width, height: b.height });
+      }
+    }
+    setEdgeBoxes(boxes);
   }, [sel, els, view, partElement]);
+
+  // Where the in-place editor sits: over the table's title, or over the name or type half of a column's row.
+  useLayoutEffect(() => {
+    if (!cellEdit) { setCellBox(null); return; }
+    const root = host.current?.querySelector(`[data-id="${CSS.escape(cellEdit.diagramId)}"]`);
+    const node = [...(root?.querySelectorAll('[data-node]') ?? [])].find((n) => n.getAttribute('data-node') === cellEdit.table);
+    const row = cellEdit.field === 'table' ? node?.querySelector('[data-head]') : [...(node?.querySelectorAll('[data-col]') ?? [])].find((n) => n.getAttribute('data-col') === cellEdit.col);
+    if (!row) { setCellEdit(null); return; }
+    const r = row.getBoundingClientRect(), h = host.current!.getBoundingClientRect(), k = view.k;
+    const left = r.left - h.left, top = r.top - h.top;
+    if (cellEdit.field === 'table') setCellBox({ left: left + 4 * k, top: top + 4 * k, width: r.width - 8 * k, height: r.height - 8 * k, size: 14 * k });
+    else if (cellEdit.field === 'name') setCellBox({ left: left + 4 * k, top: top + 2 * k, width: r.width * 0.72 - 4 * k, height: r.height - 4 * k, size: 12 * k });
+    else setCellBox({ left: left + r.width * 0.36, top: top + 2 * k, width: r.width * 0.64 - 4 * k, height: r.height - 4 * k, size: 12 * k });
+  }, [cellEdit, els, view]);
+
+  /** The column under a screen point, looking through the text drawn over its row. */
+  const columnAt = (x: number, y: number) => document.elementsFromPoint(x, y).find((n) => n.hasAttribute('data-col'))?.getAttribute('data-col') ?? undefined;
+
+  /** Saves what was typed in the in-place editor. Returns where the table and column are now called. */
+  const commitCell = (edit: CellEdit, raw: string): { table: string; col?: string } => {
+    const el = yEls.get(edit.diagramId);
+    if (!el) return edit;
+    const type = el.diagramType ?? 'erd', code = el.code ?? '', v = raw.trim();
+    let next = code, table = edit.table, col = edit.col;
+    if (edit.field === 'table') {
+      if (v && v !== table) { next = dbSetTableProps(type, code, table, { label: v }); if (next === code) toast(`There is already a table called "${v}".`, true); else table = v; }
+    } else if (col && v) {
+      const current = parseDiagram(type, code).tables.find((t) => t.id === table)?.columns.find((c) => c.path === col);
+      if (current && edit.field === 'name' && v !== current.name) {
+        next = dbUpdateColumn(type, code, table, col, { name: v });
+        if (next === code) toast(`There is already a column called "${v}".`, true); else col = col.includes('.') ? `${col.slice(0, col.lastIndexOf('.'))}.${v}` : v;
+      } else if (current && edit.field === 'type' && v !== current.type) next = dbUpdateColumn(type, code, table, col, { type: v });
+    }
+    if (next !== code) { undo.stopCapturing(); applyVisualEdit(p.doc, edit.diagramId, next); undo.stopCapturing(); }
+    if (table !== edit.table || col !== edit.col) p.onDiagramSelection({ diagramId: edit.diagramId, kind: 'node', id: table, col });
+    return { table, col };
+  };
+
+  /** Adds a column at the end of a table and starts typing its name. */
+  const addColumnAndEdit = (diagramId: string, table: string) => {
+    const el = yEls.get(diagramId);
+    if (!el) return;
+    const type = el.diagramType ?? 'erd';
+    const r = dbAddColumn(type, el.code ?? '', table, { name: 'column', type: type === 'docdb' ? 'string' : 'text' });
+    undo.stopCapturing(); applyVisualEdit(p.doc, diagramId, r.code); undo.stopCapturing();
+    p.onDiagramSelection({ diagramId, kind: 'node', id: table, col: r.path });
+    startCellEdit({ diagramId, table, col: r.path, field: 'name' });
+  };
+
+  /** Tab and Shift+Tab: save, then edit the next (or previous) field: title, then each column's name and type. Past the last one adds a column. */
+  const moveCell = (edit: CellEdit, value: string, dir: 1 | -1) => {
+    const here = commitCell(edit, value);
+    const el = yEls.get(edit.diagramId);
+    if (!el) return;
+    const table = parseDiagram(el.diagramType ?? 'erd', el.code ?? '').tables.find((t) => t.id === here.table);
+    if (!table) { setCellEdit(null); return; }
+    const seq: CellEdit[] = [{ diagramId: edit.diagramId, table: table.id, field: 'table' }, ...table.columns.flatMap((c) => [
+      { diagramId: edit.diagramId, table: table.id, col: c.path, field: 'name' as const },
+      ...(c.container ? [] : [{ diagramId: edit.diagramId, table: table.id, col: c.path, field: 'type' as const }]),
+    ])];
+    const i = seq.findIndex((x) => x.field === edit.field && x.col === here.col);
+    const target = seq[i + dir];
+    if (target) { p.onDiagramSelection({ diagramId: edit.diagramId, kind: 'node', id: table.id, col: target.col }); startCellEdit(target); }
+    else if (dir === 1) addColumnAndEdit(edit.diagramId, table.id);
+    else setCellEdit(null);
+  };
+  const cellValue = (edit: CellEdit) => {
+    const el = yEls.get(edit.diagramId);
+    const t = el && parseDiagram(el.diagramType ?? 'erd', el.code ?? '').tables.find((x) => x.id === edit.table);
+    const c = t?.columns.find((x) => x.path === edit.col);
+    return edit.field === 'table' ? edit.table : edit.field === 'name' ? c?.name ?? '' : c?.type ?? '';
+  };
 
   const changeDiagramCode = (id: string, change: (type: DiagramType, code: string) => string) => {
     const el = yEls.get(id);
@@ -795,7 +971,7 @@ export function Canvas(p: Props) {
         const cur = yEls.get(sel.diagramId)!;
         const b = boxes.get(n.id);
         // The copy keeps the original's look and name; its id gets a number so it stays distinct.
-        const r = addNode(type, cur.code ?? '', n.id, { parent: n.parent, props: { ...n.props, label: n.props.label ?? n.id } });
+        const r = isDbType(type) ? dbDuplicateTable(type, cur.code ?? '', n.id) : addNode(type, cur.code ?? '', n.id, { parent: n.parent, props: { ...n.props, label: n.props.label ?? n.id } });
         applyVisualEdit(p.doc, sel.diagramId, r.code, b ? { id: r.id, x: b.x + 24, y: b.y + 24 } : undefined);
         added.push(r.id);
       }
@@ -849,16 +1025,55 @@ export function Canvas(p: Props) {
     if (sel && label && label !== currentLabel()) changeDiagramCode(sel.diagramId, (t, c) => setNodeProps(t, c, sel.id, { label: label === sel.id ? undefined : label }));
   };
   /** Drags a new connection from a node to another node in the same diagram. */
-  const startConnect = (e: React.PointerEvent, diagramId: string, from: string) => {
+  const startConnect = (e: React.PointerEvent, diagramId: string, from: string, startCol?: string) => {
     e.stopPropagation();
+    // In a database design the relationship runs between the columns under the pointer at each end.
+    const fromCol = columnAt(e.clientX, e.clientY) ?? startCol;
     const h = host.current!.getBoundingClientRect();
     const x0 = e.clientX - h.left, y0 = e.clientY - h.top;
     setConnecting({ x0, y0, x1: x0, y1: y0 });
-    beginDrag(e, (ev) => setConnecting({ x0, y0, x1: ev.clientX - h.left, y1: ev.clientY - h.top }), (ev) => {
+    const fromEl = yEls.get(diagramId);
+    const isDb = !!fromEl && isDbType(fromEl.diagramType);
+    /** What dropping here would do: the column it lands on (a table's title means its key), and a short description. */
+    const preview = (ev: PointerEvent) => {
+      if (!isDb || !fromEl) return;
+      const hit = document.elementsFromPoint(ev.clientX, ev.clientY);
+      const node = hit.map((n) => n.closest('[data-node]')).find((n) => n && n.closest('[data-id]')?.getAttribute('data-id') === diagramId);
+      if (!node) { setConnectInfo(null); return; }
+      const table = node.getAttribute('data-node')!;
+      const toCol = columnAt(ev.clientX, ev.clientY) ?? keyColumnOf(parseDiagram(fromEl.diagramType!, fromEl.code ?? '').tables.find((t) => t.id === table) ?? { id: table, props: {}, columns: [], indexes: [], line: 0 })?.path;
+      const row = toCol ? [...node.querySelectorAll('[data-col]')].find((n) => n.getAttribute('data-col') === toCol) : undefined;
+      const rb = row?.getBoundingClientRect();
+      if (table === from && !fromCol && !columnAt(ev.clientX, ev.clientY)) { setConnectInfo(null); return; }
+      setConnectInfo({
+        box: rb ? { left: rb.left - h.left, top: rb.top - h.top, width: rb.width, height: rb.height } : null,
+        hint: `${from}.${fromCol ?? 'new column'} → ${table}.${toCol ?? 'id'}`,
+        x: ev.clientX - h.left + 14, y: ev.clientY - h.top + 16,
+      });
+    };
+    beginDrag(e, (ev) => { setConnecting({ x0, y0, x1: ev.clientX - h.left, y1: ev.clientY - h.top }); preview(ev); }, (ev) => {
       setConnecting(null);
+      setConnectInfo(null);
       const under = document.elementFromPoint(ev.clientX, ev.clientY);
       const target = under?.closest('[data-node]')?.getAttribute('data-node');
       const sameDiagram = under?.closest('[data-id]')?.getAttribute('data-id') === diagramId;
+      const el = yEls.get(diagramId);
+      const dbType = el?.diagramType && isDbType(el.diagramType) ? el.diagramType : undefined;
+      if (dbType && el && target && sameDiagram) {
+        const toCol = columnAt(ev.clientX, ev.clientY);
+        // Letting go inside the table the drag began in does nothing, unless it joins two different columns.
+        if (target === from && (fromCol === toCol || (!fromCol && !toCol))) return;
+        undo.stopCapturing();
+        // The link is always between columns: a table with none named means its key, and a new key column is added where needed.
+        const r = dbConnect(dbType, el.code ?? '', { from, to: target, fromCol, toCol, kind: 'many-to-one' });
+        if (r.index < 0) { toast(r.note, true); return; }
+        applyVisualEdit(p.doc, diagramId, r.code);
+        undo.stopCapturing();
+        toast(r.note);
+        // Selecting the new line opens the panel where its type can be chosen.
+        p.onDiagramSelection({ diagramId, kind: 'edge', id: String(r.index) });
+        return;
+      }
       if (target && sameDiagram && target !== from) changeDiagramCode(diagramId, (_t, c) => addEdge(c, from, target));
     });
   };
@@ -890,9 +1105,16 @@ export function Canvas(p: Props) {
   const partType = partEl?.diagramType ?? 'architecture';
   const partNode = sel?.kind === 'node' && partEl ? parseDiagram(partType, partEl.code ?? '').nodes.find((n) => n.id === sel.id) : undefined;
 
+  // A file that already holds a database design offers tables and collections first.
+  const dbFirst = els.some((e) => e.type === 'diagram' && isDbType(e.diagramType));
+  const dbRows = DB_ITEMS.map((i) => (
+    <button key={i.id} className="insert-row" title={`Click or drag to add a ${i.name}`} draggable onClick={() => { addDbTable(i.id); closeInsert(); }} onDragStart={(e) => { e.dataTransfer.setData(DRAG_TYPE, i.id); e.dataTransfer.effectAllowed = 'copy'; setInsertDrag(true); }} onDragEnd={closeInsert}>
+      <span className="lib-icon"><Icon name={i.icon} size={18} /></span><span className="insert-text"><b>{i.label}</b><small>{i.note}</small></span>
+    </button>
+  ));
   return (
     <div className={`canvas-shell ${p.uiHidden ? 'ui-hidden' : ''}`}>
-      <nav className="rail" aria-label="Tools">
+      {!p.readOnly && <nav className="rail" aria-label="Tools">
         <div className="rail-card">
           <button className={`rail-btn insert-toggle ${insertOpen ? 'active' : ''}`} aria-expanded={insertOpen} aria-keyshortcuts="/" aria-label={insertOpen ? 'Close insert menu' : 'Insert'} title="Insert components, shapes and groups (/)" onClick={toggleInsert}>
             <Icon name={insertOpen ? 'close' : 'plus'} size={18} /><kbd>/</kbd>
@@ -924,7 +1146,7 @@ export function Canvas(p: Props) {
         <div className="rail-card">
           <button className="rail-btn" aria-keyshortcuts="?" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => setHelpOpen(true)}><Icon name="keyboard" size={18} /><kbd>?</kbd></button>
         </div>
-      </nav>
+      </nav>}
       {insertOpen && (
         <div className={`insert-pop ${insertDrag ? 'ghost' : ''}`} role="dialog" aria-label="Insert" onKeyDown={(e) => {
           if (e.key === 'Escape') { e.preventDefault(); closeInsert(); host.current?.focus({ preventScroll: true }); }
@@ -938,7 +1160,9 @@ export function Canvas(p: Props) {
             {!q && insertView === 'root' && (
               <>
                 <h3>All categories</h3>
+                {dbFirst && dbRows}
                 <button className="insert-row" onClick={() => setInsertView('components')}><span className="lib-icon"><Icon name="server" size={18} /></span><span className="insert-text"><b>Components</b><small>Services, databases, queues, clients and more</small></span><Icon name="arrow-right" size={14} /></button>
+                {!dbFirst && dbRows}
                 <button className="insert-row" onClick={() => setInsertView('shapes')}><span className="lib-icon"><Icon name="shape-hexagon" size={18} /></span><span className="insert-text"><b>Shapes</b><small>Rectangles, diamonds, hexagons and more</small></span><Icon name="arrow-right" size={14} /></button>
                 <div className="insert-tiles">
                   <button className="insert-tile" title="Drag a group onto the canvas" draggable onDragStart={(e) => { e.dataTransfer.setData(DRAG_TYPE, GROUP); e.dataTransfer.effectAllowed = 'copy'; setInsertDrag(true); }} onDragEnd={closeInsert}><Icon name="frame" size={20} /><span>Group</span></button>
@@ -999,7 +1223,7 @@ export function Canvas(p: Props) {
         onDragOver={(e) => { if (e.dataTransfer.types.includes(DRAG_TYPE)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } }}
         onDrop={(e) => {
           const name = e.dataTransfer.getData(DRAG_TYPE);
-          if (!name) return;
+          if (!name || p.readOnly) return;
           e.preventDefault();
           const pt = toWorld(e.clientX, e.clientY);
           if (name.startsWith(LINE_PREFIX)) {
@@ -1040,11 +1264,63 @@ export function Canvas(p: Props) {
 
         {partBox && (
           <div className="part-outline" style={partBox}>
-            {sel?.kind === 'node' && !renaming && activeTool === 'select' && <div className="part-connect" role="button" aria-label="Drag to connect to another component" title="Drag to another component to connect" onPointerDown={(e) => { if (sel) startConnect(e, sel.diagramId, sel.id); }} />}
-            {partNode && !partNode.isGroup && !renaming && activeTool === 'select' && DRAGGABLE_TYPES.includes(partType) && <div className="part-resize" role="button" aria-label="Drag to resize this component" title="Drag to resize" onPointerDown={startNodeResize} />}
+            {sel?.kind === 'node' && !renaming && activeTool === 'select' && <div className="part-connect" role="button" aria-label={sel.col ? `Drag from ${sel.col} to connect it to another column` : 'Drag to connect to another component'} title={sel.col ? `Drag from ${sel.col} to a column in another table` : 'Drag to another component to connect'}
+              // With a column picked, the handle sits level with that column, where the link will start.
+              style={colBox && sel.col ? { top: colBox.top + colBox.height / 2 - partBox.top } : undefined} onPointerDown={(e) => { if (sel) startConnect(e, sel.diagramId, sel.id, sel.col); }}><Icon name="arrow-right" size={13} /></div>}
+            {partNode && !partNode.isGroup && !renaming && activeTool === 'select' && DRAGGABLE_TYPES.includes(partType) && !isDbType(partType) && <div className="part-resize" role="button" aria-label="Drag to resize this component" title="Drag to resize" onPointerDown={startNodeResize} />}
           </div>
         )}
-        {partBox && sel && partNode && !renaming && !connecting && activeTool === 'select' && !p.uiHidden && selNodes.length < 2 && VISUAL_TYPES.includes(partType) && (
+        {colBox && !cellEdit && <div className="col-outline" style={colBox} />}
+        {edgeBoxes.map((b, i) => <div key={i} className="col-outline edge" style={b} />)}
+        {connectInfo && (
+          <>
+            {connectInfo.box && <div className="col-outline drop" style={connectInfo.box} />}
+            <div className="connect-hint" style={{ left: connectInfo.x, top: connectInfo.y }}>{connectInfo.hint}</div>
+          </>
+        )}
+        {partBox && sel?.kind === 'node' && isDbType(partType) && !cellEdit && !connecting && activeTool === 'select' && !p.uiHidden && selNodes.length < 2 && (
+          <button className="db-add-col" style={{ left: partBox.left + partBox.width / 2, top: partBox.top + partBox.height + 8 }}
+            onPointerDown={(e) => e.stopPropagation()} onClick={() => addColumnAndEdit(sel.diagramId, sel.id)} title="Add a column (then Tab for the next one)">
+            <Icon name="plus" size={12} /> {partType === 'docdb' ? 'Field' : 'Column'}
+          </button>
+        )}
+        {cellEdit && cellBox && (() => {
+          const edit = cellEdit;
+          const key = `${edit.diagramId}/${edit.table}/${edit.col ?? ''}/${edit.field}`;
+          const style = { left: cellBox.left, top: cellBox.top, width: cellBox.width, height: cellBox.height, fontSize: cellBox.size };
+          const accept = (value: string) => { cellDone.current = true; commitCell(edit, value); setCellEdit(null); host.current?.focus({ preventScroll: true }); };
+          const keys = (e: React.KeyboardEvent<HTMLInputElement>) => {
+            e.stopPropagation();
+            const value = e.currentTarget.value;
+            if (e.key === 'Enter') { e.preventDefault(); accept(value); }
+            else if (e.key === 'Escape') { e.preventDefault(); cellDone.current = true; setCellEdit(null); host.current?.focus({ preventScroll: true }); }
+            else if (e.key === 'Tab') { e.preventDefault(); cellDone.current = true; moveCell(edit, value, e.shiftKey ? -1 : 1); }
+          };
+          const blur = (e: React.FocusEvent<HTMLInputElement>) => {
+            if (cellDone.current) return;
+            cellDone.current = true;
+            commitCell(edit, e.currentTarget.value);
+            setCellEdit((cur) => (cur === edit ? null : cur));
+          };
+          const label = edit.field === 'table' ? 'Table name' : edit.field === 'name' ? 'Column name' : 'Column type';
+          if (edit.field === 'type') {
+            const names = parseDiagram(partType, partEl?.code ?? '').tables.map((t) => t.id).filter((n) => n !== edit.table);
+            return (
+              <div className="cell-edit-wrap" style={style}>
+                <ComboInput key={key} className="cell-edit type" value={cellValue(edit)} groups={typeGroups(partType === 'docdb', names, cellValue(edit))} ariaLabel={label}
+                  autoFocus openOnMount selectOnFocus chevron={false} onPick={accept} onKeyDown={keys} onBlur={blur} />
+              </div>
+            );
+          }
+          return (
+            <input
+              key={key} className={`cell-edit ${edit.field}`} style={style} autoFocus spellCheck={false} aria-label={label}
+              defaultValue={cellValue(edit)} onFocus={(e) => e.currentTarget.select()} onBlur={blur}
+              onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onKeyDown={keys}
+            />
+          );
+        })()}
+        {partBox && sel && partNode && !renaming && !connecting && activeTool === 'select' && !p.uiHidden && selNodes.length < 2 && VISUAL_TYPES.includes(partType) && !isDbType(partType) && (
           <StyleBar box={partBox} props={partNode.props} isGroup={partNode.isGroup} onChange={(patch) => changeDiagramCode(sel.diagramId, (t, c) => setNodeProps(t, c, sel.id, patch))} />
         )}
         {connecting && (
@@ -1091,9 +1367,11 @@ export function Canvas(p: Props) {
         })()}
 
         <div className="zoombar" onPointerDown={(e) => e.stopPropagation()}>
-          <button aria-label="Undo" title="Undo (Ctrl+Z)" onClick={() => undo.undo()}><Icon name="undo" /></button>
-          <button aria-label="Redo" title="Redo (Ctrl+Shift+Z)" onClick={() => undo.redo()}><Icon name="redo" /></button>
-          <span className="tool-sep" />
+          {!p.readOnly && <>
+            <button aria-label="Undo" title="Undo (Ctrl+Z)" onClick={() => undo.undo()}><Icon name="undo" /></button>
+            <button aria-label="Redo" title="Redo (Ctrl+Shift+Z)" onClick={() => undo.redo()}><Icon name="redo" /></button>
+            <span className="tool-sep" />
+          </>}
           <button aria-label="Zoom out" title="Zoom out" onClick={() => zoomAt(1 / 1.2)}>−</button>
           <ZoomMenu
             zoom={view.k} onZoomIn={() => zoomAt(1.2)} onZoomOut={() => zoomAt(1 / 1.2)}
@@ -1123,7 +1401,7 @@ export function Canvas(p: Props) {
         {activeTool === 'connect' && <div className="mode-hint" role="status">Drag from one component to another. Press <kbd>Esc</kbd> when you're done.</div>}
         {lineTool && <div className="mode-hint" role="status">Drag on the canvas to draw {lineTool.kind === 'arrow' ? 'an arrow' : 'a line'}. Hold <kbd>Shift</kbd> for 45° angles, <kbd>Esc</kbd> to cancel.</div>}
         {armedShape && <div className="mode-hint" role="status">Click on the canvas to place a {armedShape.label.toLowerCase()}. Press <kbd>Esc</kbd> to cancel.</div>}
-        {empty && (
+        {empty && !p.readOnly && (
           <div className="canvas-empty">
             <b>Drag a component here to start</b>
             <span className="muted">Then use Connect to draw arrows between components.</span>

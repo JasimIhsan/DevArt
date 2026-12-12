@@ -1,10 +1,12 @@
 // Converts DevArt diagram code to Mermaid. Layout, icons, colours and style properties (border, fill, text) have
 // no Mermaid equivalent and are dropped; only `shape` carries over.
 import { parseDiagram, type GraphEdge, type SeqItem } from './dsl.ts';
-import type { DiagramType } from './types.ts';
+import type { Cardinality, DiagramType } from './types.ts';
 
 const quote = (s: string) => `"${s.replace(/"/g, '#quot;')}"`;
 const word = (s: string) => s.replace(/\W+/g, '_') || '_';
+/** Mermaid column types may hold parentheses and brackets, e.g. `varchar(255)` or `string[]`. */
+const typeWord = (s: string) => s.replace(/\s+/g, '').replace(/[^\w()[\]-]/g, '_') || '_';
 const DIRECTION: Record<string, string> = { right: 'LR', down: 'TD', left: 'RL', up: 'BT' };
 
 function node(id: string, label: string, shape?: string, kind?: string) {
@@ -54,6 +56,9 @@ function graph(type: DiagramType, code: string) {
   return out;
 }
 
+const LEFT: Record<Cardinality, string> = { '1..1': '||', '0..1': '|o', '0..*': '}o', '1..*': '}|' };
+const RIGHT: Record<Cardinality, string> = { '1..1': '||', '0..1': 'o|', '0..*': 'o{', '1..*': '|{' };
+
 function erd(code: string) {
   const d = parseDiagram('erd', code);
   const out = ['erDiagram'];
@@ -61,15 +66,14 @@ function erd(code: string) {
   for (const t of d.tables) {
     out.push(`  ${name(t.props.label ?? t.id)} {`);
     for (const c of t.columns) {
-      const keys = c.attrs.map((a) => ({ pk: 'PK', fk: 'FK', unique: 'UK' } as Record<string, string>)[a.toLowerCase()]).filter(Boolean);
-      out.push(`    ${word(c.type || 'string')} ${word(c.name)}${keys.length ? ` ${keys.join(',')}` : ''}`);
+      const keys = [c.pk && 'PK', c.fk && 'FK', c.unique && 'UK'].filter(Boolean);
+      out.push(`    ${typeWord(c.type || 'string')} ${word(c.path)}${keys.length ? ` ${keys.join(',')}` : ''}`);
     }
     out.push('  }');
   }
   const label = (id: string) => name(d.tables.find((t) => t.id === id)?.props.label ?? id);
   for (const r of d.relations) {
-    const card = r.op === '<' ? '||--o{' : r.op === '-' ? '||--||' : r.op === '<>' ? '}o--o{' : '}o--||';
-    out.push(`  ${label(r.from)} ${card} ${label(r.to)} : ${quote(r.label ?? '')}`);
+    out.push(`  ${label(r.from)} ${LEFT[r.fromCard]}--${RIGHT[r.toCard]} ${label(r.to)} : ${quote(r.label ?? '')}`);
   }
   return out;
 }
@@ -103,7 +107,7 @@ function sequence(code: string) {
 }
 
 export function toMermaid(type: DiagramType, code: string): string {
-  const lines = type === 'erd' ? erd(code) : type === 'sequence' ? sequence(code) : graph(type, code);
+  const lines = type === 'erd' || type === 'docdb' ? erd(code) : type === 'sequence' ? sequence(code) : graph(type, code);
   const title = parseDiagram(type, code).directives.title;
   return (title ? `---\ntitle: ${quote(title)}\n---\n` : '') + lines.join('\n');
 }
