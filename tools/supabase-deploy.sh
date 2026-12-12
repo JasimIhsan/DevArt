@@ -71,7 +71,8 @@ if [ "$DO_DB" = 1 ]; then
   # --dry-run lists them without applying. A mismatch between local and remote history shows up here, not in production.
   sb db push --linked --dry-run ${PW[@]+"${PW[@]}"} 2>&1 | sed 's/^/    /' || die "Could not read the migration history. Is SUPABASE_DB_PASSWORD set and correct?"
   if [ "$DRY" = 0 ]; then
-    sb db push --linked ${PW[@]+"${PW[@]}"} 2>&1 | sed 's/^/    /'
+    # --yes: the CLI asks before changing production, and this script (and CI) cannot answer. Running it is the consent.
+    sb db push --linked --yes ${PW[@]+"${PW[@]}"} 2>&1 | sed 's/^/    /'
     ok "migrations applied"
   else
     echo "    (dry run: nothing applied)"
@@ -91,12 +92,12 @@ if [ "$DO_FN" = 1 ]; then
     cp dist-mcp/index.js "$WORK/supabase/functions/mcp/index.ts"
     cp supabase/config.toml "$WORK/supabase/config.toml"
     # The token is a DevArt token, not a Supabase JWT, so JWT verification stays off.
-    (cd "$WORK" && sb functions deploy mcp --no-verify-jwt --use-api --project-ref "$REF") 2>&1 | sed 's/^/    /'
+    (cd "$WORK" && sb functions deploy mcp --no-verify-jwt --use-api --yes --project-ref "$REF") 2>&1 | sed 's/^/    /'
     ok "function deployed"
     # embed serves public images of diagrams whose link is open, so it takes no token either.
     mkdir -p "$WORK/supabase/functions/embed"
     cp dist-mcp/embed.js "$WORK/supabase/functions/embed/index.ts"
-    (cd "$WORK" && sb functions deploy embed --no-verify-jwt --use-api --project-ref "$REF") 2>&1 | sed 's/^/    /'
+    (cd "$WORK" && sb functions deploy embed --no-verify-jwt --use-api --yes --project-ref "$REF") 2>&1 | sed 's/^/    /'
     ok "embed function deployed"
     if [ -n "${APP_URL:-}" ]; then sb secrets set "APP_URL=$APP_URL" --project-ref "$REF" >/dev/null 2>&1 && ok "APP_URL set"; fi
   fi
