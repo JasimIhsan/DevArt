@@ -67,8 +67,6 @@ Deleted and untouched blank diagrams are skipped (add `--include-deleted` to bri
 
 **Arrange automatically** in the right panel resets positions to the automatic layout. **Edit as code** shows the diagram's code, which stays in step with visual edits. **Export** gives you PNG, SVG, or PDF at 1x, 2x, or 3x, with an option for a transparent background. Changes save to your account as you work.
 
-The home page also lists **templates** to start from. See [Templates](#templates).
-
 ## Install as an app
 
 DevArt is a Progressive Web App. In Chrome or Edge, click **Install app** on the home page, or use the install icon in the address bar. New versions install in the background and show an **Update** button when ready. Diagrams are stored in Supabase, so editing needs a connection.
@@ -125,7 +123,7 @@ Converting is lossy in both directions. DevArt icons, colours, descriptions, and
 
 ## Templates
 
-DevArt includes these diagrams to start from:
+DevArt includes these example diagrams. The home page no longer shows them; ask Claude for one through the MCP server (`list_templates`), or read their code:
 
 | Id | Template | Type |
 | --- | --- | --- |
@@ -143,7 +141,7 @@ DevArt includes these diagrams to start from:
 | `store-documents` | Online store (MongoDB) | Documents |
 | `chat-documents` | Chat app (Firestore) | Documents |
 
-Pick one under **Start from a template** on the home page. They are defined in `src/core/templates.ts`.
+They are defined in `src/core/templates.ts`.
 
 ## Security
 
@@ -153,7 +151,7 @@ Pick one under **Start from a template** on the home page. They are defined in `
 
 ## Removed features
 
-DevArt was simplified to focus on architecture diagrams. These are gone from the app: Draw with AI, documents, freehand drawing and shape tools, sticky notes, images, device frames, code blocks, comments, version history, presentation mode, share links, embeds, the old templates gallery, style presets, custom icons, folders, the trash view, workspaces, API tokens, settings, audit logs, and importing from draw.io and Visio.
+DevArt was simplified to focus on architecture diagrams. These are gone from the app: Draw with AI, documents, freehand drawing and shape tools, sticky notes, images, device frames, code blocks, comments, version history, presentation mode, the templates gallery, style presets, custom icons, the trash view, workspaces, settings, audit logs, and importing from draw.io and Visio.
 
 Also gone with the move to Supabase: the local server, the REST API, live multi-window sync, and offline editing. See [Roadmap](#roadmap).
 

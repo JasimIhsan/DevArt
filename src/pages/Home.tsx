@@ -7,7 +7,6 @@ import { templateById } from '../core/templates.ts';
 import { UserMenu } from '../components/UserMenu.tsx';
 import { Icon, Logo } from '../components/ui.tsx';
 import { InstallButton } from '../pwa.tsx';
-import { TemplatePicker } from '../components/TemplatePicker.tsx';
 import { FileBrowser } from '../components/FileBrowser.tsx';
 import { FolderIcon } from '../components/FolderIcon.tsx';
 import { NotificationBell } from '../components/NotificationBell.tsx';
@@ -79,7 +78,6 @@ export function HomePage() {
           <FileBrowser files={data.files} folders={data.folders} folderId={folderId} theme={theme}
             onOpenFolder={openFolder} onChanged={reload} onNewDiagram={drawManually} />
         )}
-        <TemplatePicker folderId={folderId} />
       </main>
     </div>
   );
