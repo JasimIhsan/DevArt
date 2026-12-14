@@ -46,11 +46,18 @@ Any client that supports remote (streamable HTTP) MCP servers works. Use the URL
 | --- | --- |
 | `get_syntax_guide` | Returns the diagram syntax and examples for `architecture`, `flowchart`, `erd`, `docdb`, `sequence` or `bpmn`. Claude reads this first. |
 | `list_templates` | Lists the ready-made example diagrams. |
-| `list_diagrams` | Lists your diagrams, newest first, with links. |
-| `get_diagram` | Returns a diagram's title and its code. |
-| `create_diagram` | Creates a diagram from code and returns its link. With `embed: true` it also opens a view-only link and returns Markdown to paste into a document. |
+| `list_diagrams` | Lists your diagrams, pinned first and then newest, with links and the folder each is in. Can list one folder, with or without its subfolders. |
+| `search_diagrams` | Finds diagrams whose title or code contains some text, such as a table or service name. Can be limited to a folder, a diagram type or pinned diagrams. |
+| `get_diagram` | Returns a diagram's title, folder and code. |
+| `create_diagram` | Creates a diagram from code and returns its link. With `embed: true` it also opens a view-only link and returns Markdown to paste into a document. `folder_id` puts it in a folder. |
 | `update_diagram` | Replaces a diagram's code and/or renames it. |
 | `share_diagram` | Returns Markdown that shows a live image of a diagram in a document, and opens its link to view-only (or makes it private again). |
+| `move_diagrams` | Moves up to 100 diagrams into a folder, or to the top level. |
+| `pin_diagram` | Pins a diagram so it is listed first, or unpins it. |
+| `list_folders` | Lists your folders as a tree, with each one's path, icon, colour, pin and how many diagrams it holds. |
+| `create_folder` | Creates a folder at the top level or inside another, with an optional icon and colour. |
+| `update_folder` | Renames a folder, moves it into another folder or to the top level, changes its icon or colour, or pins it. |
+| `delete_folder` | Deletes a folder. Its diagrams and subfolders move up a level; nothing inside is deleted. |
 | `delete_diagram` | Removes a diagram from your list. It is only marked deleted, so it can be restored from the database. |
 | `render_diagram` | Renders a diagram, or unsaved code, to SVG to check how it looks. |
 | `export_schema` | Turns a database design (`erd` or `docdb`) into SQL, PostgreSQL, MySQL, SQLite, JavaScript, TypeScript, Prisma, Drizzle, TypeORM, Mongoose or JSON Schema. Can export only some tables. |

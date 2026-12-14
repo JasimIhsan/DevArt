@@ -18,6 +18,7 @@ import { fromSql } from '../../../src/core/sql.ts';
 import { validateDb } from '../../../src/core/validate.ts';
 import { isDbType } from '../../../src/core/types.ts';
 import { embedSnippets } from '../../../src/core/embed.ts';
+import { FOLDER_COLORS, FOLDER_ICONS, folderAndDescendants, folderPath, type Folder } from '../../../src/core/folders.ts';
 import { DIAGRAM_TYPES, type CanvasElement, type DiagramType, type Theme } from '../../../src/core/types.ts';
 
 declare const Deno: { env: { get(k: string): string | undefined }; serve(h: (r: Request) => Response | Promise<Response>): void };
@@ -102,10 +103,10 @@ async function openLinkForViewing(uid: string, id: string) {
 }
 
 async function load(uid: string, id: string) {
-  const { data, error } = await db.from('files').select('id, title, canvas, updated_at, link_access').eq('id', id).eq('owner_id', uid).is('deleted_at', null).maybeSingle();
+  const { data, error } = await db.from('files').select(FILE_COLS).eq('id', id).eq('owner_id', uid).is('deleted_at', null).maybeSingle();
   if (error) throw new ToolError(error.message);
   if (!data) throw new ToolError('No diagram with that id. Use list_diagrams to see yours.');
-  return data as { id: string; title: string; canvas: CanvasElement[]; updated_at: string; link_access: string };
+  return data as FileRow;
 }
 
 /** Checks code and returns issues; refuses code with errors so a broken diagram is never saved. */
@@ -130,6 +131,72 @@ async function dbSource(uid: string, a: Args): Promise<{ type: DiagramType; code
   return { type, code: need(a, 'code', MAX_CODE + 1) };
 }
 
+// ---------- folders ----------
+
+/** All of the owner's folders, in the shape the app's folder helpers use. */
+async function loadFolders(uid: string): Promise<Folder[]> {
+  const { data, error } = await db.from('folders').select('id, parent_id, name, icon, color, pinned_at, created_at, updated_at').eq('owner_id', uid);
+  if (error) throw new ToolError(error.message);
+  return (data ?? []).map((r) => ({
+    id: r.id, parentId: r.parent_id, name: r.name, icon: r.icon, color: r.color, pinned: !!r.pinned_at,
+    createdAt: Date.parse(r.created_at), updatedAt: Date.parse(r.updated_at),
+  }));
+}
+/** "Work / Backend / Auth", or null for the top level. */
+const pathOf = (folders: Folder[], id: string | null) => (id ? folderPath(folders, id).map((f) => f.name).join(' / ') || null : null);
+
+/**
+ * Reads a folder argument. undefined: not given. null: the top level (null, "", "root" or "top").
+ * Otherwise the id of one of the owner's folders, or a ToolError.
+ */
+function folderArg(a: Args, k: string, folders: Folder[]): string | null | undefined {
+  const v = a[k];
+  if (v === undefined) return undefined;
+  if (v === null || v === '' || v === 'root' || v === 'top') return null;
+  if (typeof v !== 'string' || !/^[0-9a-f-]{36}$/i.test(v)) throw new ToolError(`"${k}" must be a folder id from list_folders, or null for the top level`);
+  if (!folders.some((f) => f.id === v)) throw new ToolError(`No folder with that ${k}. Use list_folders to see yours.`);
+  return v;
+}
+const needFolder = (a: Args, folders: Folder[]) => {
+  const id = folderArg(a, 'id', folders);
+  if (!id) throw new ToolError('"id" must be a folder id from list_folders');
+  return folders.find((f) => f.id === id)!;
+};
+function iconArg(a: Args) {
+  const v = str(a, 'icon', 40);
+  if (v !== undefined && !(FOLDER_ICONS as readonly string[]).includes(v)) throw new ToolError(`"icon" must be one of: ${FOLDER_ICONS.join(', ')}`);
+  return v;
+}
+function colorArg(a: Args) {
+  const v = str(a, 'color', 20);
+  if (v !== undefined && !(FOLDER_COLORS as readonly string[]).includes(v)) throw new ToolError(`"color" must be one of: ${FOLDER_COLORS.join(', ')}`);
+  return v;
+}
+function folderName(a: Args, required: boolean) {
+  const v = (required ? need(a, 'name', 80) : str(a, 'name', 80))?.trim();
+  if (v !== undefined && !v) throw new ToolError('"name" cannot be empty');
+  return v;
+}
+const folderOut = (folders: Folder[], f: Folder) => ({
+  id: f.id, name: f.name, path: pathOf(folders, f.id), parent_id: f.parentId, icon: f.icon, color: f.color, pinned: f.pinned,
+});
+const ids = (a: Args, k: string) => {
+  const v = a[k];
+  const list = typeof v === 'string' ? [v] : v;
+  if (!Array.isArray(list) || !list.length) throw new ToolError(`"${k}" must be a list of diagram ids`);
+  if (list.length > 100) throw new ToolError(`At most 100 ids at a time`);
+  for (const x of list) if (typeof x !== 'string' || !/^[0-9a-f-]{36}$/i.test(x)) throw new ToolError(`"${k}" must hold diagram ids from list_diagrams`);
+  return [...new Set(list as string[])];
+};
+type FileRow = { id: string; title: string; canvas: CanvasElement[]; updated_at: string; link_access: string; folder_id: string | null; pinned_at: string | null };
+const FILE_COLS = 'id, title, canvas, updated_at, link_access, folder_id, pinned_at';
+const fileOut = (folders: Folder[], f: FileRow) => ({
+  id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id), link_access: f.link_access,
+  folder_id: f.folder_id, folder: pathOf(folders, f.folder_id), pinned: !!f.pinned_at,
+  diagram_types: diagramEls(f.canvas).map((e) => e.diagramType ?? 'architecture'),
+});
+const FOLDER_PROP = { type: ['string', 'null'], description: 'Folder id from list_folders, or null for the top level.' };
+
 const TOOLS: { name: string; description: string; inputSchema: object; run: (uid: string, a: Args) => Promise<unknown> }[] = [
   {
     name: 'get_syntax_guide',
@@ -145,16 +212,64 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
   },
   {
     name: 'list_diagrams',
-    description: 'Lists your diagrams, most recently edited first.',
-    inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 50.' } } },
+    description: 'Lists your diagrams, pinned first, then most recently edited. Each one says which folder it is in. Pass folder_id to list one folder (null for the top level); add include_subfolders to also list what is below it. To find diagrams by name or content, use search_diagrams.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 50.' },
+        folder_id: FOLDER_PROP,
+        include_subfolders: { type: 'boolean', description: 'With folder_id, also list diagrams in folders below it. Default false.' },
+      },
+    },
     run: async (uid, a) => {
-      const limit = Math.min(Math.max(Number(a.limit) || 50, 1), 100);
-      const { data, error } = await db.from('files').select('id, title, canvas, updated_at, link_access').eq('owner_id', uid).is('deleted_at', null).order('updated_at', { ascending: false }).limit(limit);
+      const limit = Math.min(Math.max(Number(a.limit) || 50, 1), 200);
+      const folders = await loadFolders(uid);
+      const folder = folderArg(a, 'folder_id', folders);
+      let q = db.from('files').select(FILE_COLS).eq('owner_id', uid).is('deleted_at', null);
+      if (folder === null) q = q.is('folder_id', null);
+      else if (folder) q = a.include_subfolders ? q.in('folder_id', [...folderAndDescendants(folders, folder)]) : q.eq('folder_id', folder);
+      const { data, error } = await q.order('pinned_at', { ascending: false, nullsFirst: false }).order('updated_at', { ascending: false }).limit(limit);
       if (error) throw new ToolError(error.message);
-      return (data ?? []).map((f) => ({
-        id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id), link_access: f.link_access,
-        diagram_types: diagramEls(f.canvas as CanvasElement[]).map((e) => e.diagramType ?? 'architecture'),
-      }));
+      return (data as FileRow[] ?? []).map((f) => fileOut(folders, f));
+    },
+  },
+  {
+    name: 'search_diagrams',
+    description: 'Finds your diagrams whose title or diagram code contains the text (case ignored), for example a table or service name. Title matches come first. Narrow it with folder_id (and the folders below it), type, or pinned_only.',
+    inputSchema: {
+      type: 'object', required: ['query'],
+      properties: {
+        query: { type: 'string', description: 'Text to look for. Empty matches everything, to filter by folder, type or pin alone.' },
+        folder_id: { ...FOLDER_PROP, description: 'Only this folder and the folders below it; null for the top level only.' },
+        type: { type: 'string', enum: DIAGRAM_TYPES, description: 'Only files holding a diagram of this type.' },
+        pinned_only: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 25.' },
+      },
+    },
+    run: async (uid, a) => {
+      const query = (str(a, 'query', 200) ?? '').trim().toLowerCase();
+      const limit = Math.min(Math.max(Number(a.limit) || 25, 1), 100);
+      const type = a.type === undefined ? undefined : diagramType(a);
+      const folders = await loadFolders(uid);
+      const folder = folderArg(a, 'folder_id', folders);
+      let q = db.from('files').select(FILE_COLS).eq('owner_id', uid).is('deleted_at', null);
+      if (folder === null) q = q.is('folder_id', null);
+      else if (folder) q = q.in('folder_id', [...folderAndDescendants(folders, folder)]);
+      if (a.pinned_only) q = q.not('pinned_at', 'is', null);
+      const { data, error } = await q.order('updated_at', { ascending: false }).limit(1000);
+      if (error) throw new ToolError(error.message);
+      const hits: { rank: number; out: unknown }[] = [];
+      for (const f of (data as FileRow[]) ?? []) {
+        const els = diagramEls(f.canvas);
+        if (type && !els.some((e) => (e.diagramType ?? 'architecture') === type)) continue;
+        if (!query) { hits.push({ rank: 0, out: fileOut(folders, f) }); continue; }
+        if (f.title.toLowerCase().includes(query)) { hits.push({ rank: 0, out: { ...fileOut(folders, f), matched: 'title' } }); continue; }
+        // Show the first line of code that matches, so it's clear why the diagram was found.
+        const line = els.flatMap((e) => (e.code ?? '').split('\n')).find((l) => l.toLowerCase().includes(query));
+        if (line !== undefined) hits.push({ rank: 1, out: { ...fileOut(folders, f), matched: 'code', match: line.trim().slice(0, 160) } });
+      }
+      hits.sort((x, y) => x.rank - y.rank);
+      return { total: hits.length, results: hits.slice(0, limit).map((h) => h.out) };
     },
   },
   {
@@ -163,8 +278,10 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string', description: 'Diagram id from list_diagrams.' } } },
     run: async (uid, a) => {
       const f = await load(uid, uuid(a));
+      const folders = await loadFolders(uid);
       return {
         id: f.id, title: f.title, updated_at: f.updated_at, url: link(f.id), link_access: f.link_access,
+        folder_id: f.folder_id, folder: pathOf(folders, f.folder_id), pinned: !!f.pinned_at,
         ...(f.link_access !== 'restricted' ? { embed: embedInfo(f.id, f.title) } : {}),
         diagrams: diagramEls(f.canvas).map((e) => ({ element_id: e.id, type: e.diagramType ?? 'architecture', code: e.code ?? '' })),
         other_elements: f.canvas.length - diagramEls(f.canvas).length,
@@ -181,6 +298,7 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
         code: { type: 'string', description: 'Diagram code in DevArt syntax.' },
         type: { type: 'string', enum: DIAGRAM_TYPES, description: 'Default architecture.' },
         embed: { type: 'boolean', description: 'Make the link view-only for anyone who has it (only the owner can edit) and return Markdown that shows a live image of the diagram. Use for diagrams going into documents.' },
+        folder_id: { ...FOLDER_PROP, description: 'Folder to put it in (from list_folders or create_folder). Default the top level.' },
       },
     },
     run: async (uid, a) => {
@@ -188,12 +306,14 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
       const embed = a.embed === true;
       const code = need(a, 'code', MAX_CODE + 1);
       const type = diagramType(a, 'architecture');
+      const folders = a.folder_id === undefined ? [] : await loadFolders(uid);
+      const folder = folderArg(a, 'folder_id', folders) ?? null;
       const warnings = check(type, code);
       const size = diagramSize({ diagramType: type, code });
       const el: CanvasElement = { id: crypto.randomUUID().slice(0, 12), type: 'diagram', x: 0, y: 0, z: 1, ...size, diagramType: type, code, title };
-      const { data, error } = await db.from('files').insert({ owner_id: uid, title, canvas: [el], link_access: embed ? 'view' : 'restricted' }).select('id').single();
+      const { data, error } = await db.from('files').insert({ owner_id: uid, title, canvas: [el], folder_id: folder, link_access: embed ? 'view' : 'restricted' }).select('id').single();
       if (error) throw new ToolError(error.message);
-      return { id: data.id, url: link(data.id), warnings: fmtIssues(warnings), ...(embed ? { embed: embedInfo(data.id, title) } : {}) };
+      return { id: data.id, url: link(data.id), folder: pathOf(folders, folder), warnings: fmtIssues(warnings), ...(embed ? { embed: embedInfo(data.id, title) } : {}) };
     },
   },
   {
@@ -259,6 +379,134 @@ const TOOLS: { name: string; description: string; inputSchema: object; run: (uid
       const { error } = await db.from('files').update({ deleted_at: new Date().toISOString() }).eq('id', f.id).eq('owner_id', uid);
       if (error) throw new ToolError(error.message);
       return { deleted: f.id, title: f.title };
+    },
+  },
+  {
+    name: 'move_diagrams',
+    description: 'Moves one or more diagrams into a folder, or to the top level with folder_id null.',
+    inputSchema: {
+      type: 'object', required: ['ids', 'folder_id'],
+      properties: { ids: { type: 'array', items: { type: 'string' }, description: 'Diagram ids, up to 100.' }, folder_id: FOLDER_PROP },
+    },
+    run: async (uid, a) => {
+      const list = ids(a, 'ids');
+      const folders = await loadFolders(uid);
+      if (a.folder_id === undefined) throw new ToolError('"folder_id" is required (null for the top level)');
+      const folder = folderArg(a, 'folder_id', folders) ?? null;
+      const { data, error } = await db.from('files').update({ folder_id: folder }).in('id', list).eq('owner_id', uid).is('deleted_at', null).select('id');
+      if (error) throw new ToolError(error.message);
+      const moved = (data ?? []).map((r) => r.id as string);
+      const missing = list.filter((x) => !moved.includes(x));
+      return { moved: moved.length, folder_id: folder, folder: pathOf(folders, folder) ?? 'top level', ...(missing.length ? { not_found: missing } : {}) };
+    },
+  },
+  {
+    name: 'pin_diagram',
+    description: 'Pins a diagram so it is listed first in its folder, or unpins it with pinned: false.',
+    inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, pinned: { type: 'boolean', description: 'Default true.' } } },
+    run: async (uid, a) => {
+      const f = await load(uid, uuid(a));
+      const pinned = a.pinned !== false;
+      const { error } = await db.from('files').update({ pinned_at: pinned ? new Date().toISOString() : null }).eq('id', f.id).eq('owner_id', uid);
+      if (error) throw new ToolError(error.message);
+      return { id: f.id, title: f.title, pinned };
+    },
+  },
+  {
+    name: 'list_folders',
+    description: 'Lists your folders as a tree: each with its full path, parent, icon, colour, whether it is pinned, and how many diagrams it holds (directly, and with everything below it).',
+    inputSchema: { type: 'object', properties: {} },
+    run: async (uid) => {
+      const folders = await loadFolders(uid);
+      const { data, error } = await db.from('files').select('folder_id').eq('owner_id', uid).is('deleted_at', null);
+      if (error) throw new ToolError(error.message);
+      const direct = new Map<string | null, number>();
+      for (const r of data ?? []) direct.set(r.folder_id, (direct.get(r.folder_id) ?? 0) + 1);
+      const rows = folders.map((f) => ({
+        ...folderOut(folders, f),
+        diagrams: direct.get(f.id) ?? 0,
+        diagrams_including_subfolders: [...folderAndDescendants(folders, f.id)].reduce((n, id) => n + (direct.get(id) ?? 0), 0),
+      }));
+      rows.sort((x, y) => Number(y.pinned) - Number(x.pinned) || (x.path ?? '').localeCompare(y.path ?? ''));
+      return { top_level_diagrams: direct.get(null) ?? 0, folders: rows, icons: FOLDER_ICONS, colors: FOLDER_COLORS };
+    },
+  },
+  {
+    name: 'create_folder',
+    description: 'Creates a folder, at the top level or inside parent_id. Optional icon (a Lucide icon name from list_folders "icons") and color. Folders nest up to 20 deep.',
+    inputSchema: {
+      type: 'object', required: ['name'],
+      properties: {
+        name: { type: 'string', description: 'Up to 80 characters.' },
+        parent_id: { ...FOLDER_PROP, description: 'Folder to create it in. Default the top level.' },
+        icon: { type: 'string', enum: [...FOLDER_ICONS], description: 'Default folder.' },
+        color: { type: 'string', enum: [...FOLDER_COLORS], description: 'Default slate.' },
+        pinned: { type: 'boolean' },
+      },
+    },
+    run: async (uid, a) => {
+      const folders = await loadFolders(uid);
+      const name = folderName(a, true)!;
+      const parent = folderArg(a, 'parent_id', folders) ?? null;
+      const icon = iconArg(a), color = colorArg(a);
+      const { data, error } = await db.from('folders')
+        .insert({ owner_id: uid, name, parent_id: parent, ...(icon ? { icon } : {}), ...(color ? { color } : {}), ...(a.pinned ? { pinned_at: new Date().toISOString() } : {}) })
+        .select('id, parent_id, name, icon, color, pinned_at').single();
+      if (error) throw new ToolError(error.message);
+      const f: Folder = { id: data.id, parentId: data.parent_id, name: data.name, icon: data.icon, color: data.color, pinned: !!data.pinned_at, createdAt: 0, updatedAt: 0 };
+      return folderOut([...folders, f], f);
+    },
+  },
+  {
+    name: 'update_folder',
+    description: 'Renames a folder, moves it into another folder (parent_id, or null for the top level), changes its icon or colour, or pins or unpins it. Send only what changes. A folder cannot move inside itself.',
+    inputSchema: {
+      type: 'object', required: ['id'],
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parent_id: FOLDER_PROP,
+        icon: { type: 'string', enum: [...FOLDER_ICONS] },
+        color: { type: 'string', enum: [...FOLDER_COLORS] },
+        pinned: { type: 'boolean' },
+      },
+    },
+    run: async (uid, a) => {
+      const folders = await loadFolders(uid);
+      const f = needFolder(a, folders);
+      const patch: Record<string, unknown> = {};
+      const name = folderName(a, false); if (name) patch.name = name;
+      const icon = iconArg(a); if (icon) patch.icon = icon;
+      const color = colorArg(a); if (color) patch.color = color;
+      if (typeof a.pinned === 'boolean') patch.pinned_at = a.pinned ? new Date().toISOString() : null;
+      const parent = folderArg(a, 'parent_id', folders);
+      if (parent !== undefined) {
+        if (parent && folderAndDescendants(folders, f.id).has(parent)) throw new ToolError('A folder cannot move inside itself or one of its own subfolders');
+        patch.parent_id = parent;
+      }
+      if (!Object.keys(patch).length) throw new ToolError('Send at least one of name, parent_id, icon, color or pinned');
+      const { data, error } = await db.from('folders').update(patch).eq('id', f.id).eq('owner_id', uid).select('id, parent_id, name, icon, color, pinned_at').single();
+      if (error) throw new ToolError(error.message);
+      const next: Folder = { ...f, parentId: data.parent_id, name: data.name, icon: data.icon, color: data.color, pinned: !!data.pinned_at };
+      return folderOut(folders.map((x) => (x.id === f.id ? next : x)), next);
+    },
+  },
+  {
+    name: 'delete_folder',
+    description: 'Deletes a folder. Nothing inside is deleted: its diagrams and subfolders move up into its parent folder (or the top level).',
+    inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
+    run: async (uid, a) => {
+      const folders = await loadFolders(uid);
+      const f = needFolder(a, folders);
+      const up = f.parentId;
+      // Move the contents up first, so the delete never cascades into anything.
+      const files = await db.from('files').update({ folder_id: up }).eq('folder_id', f.id).eq('owner_id', uid).select('id');
+      if (files.error) throw new ToolError(files.error.message);
+      const subs = await db.from('folders').update({ parent_id: up }).eq('parent_id', f.id).eq('owner_id', uid).select('id');
+      if (subs.error) throw new ToolError(subs.error.message);
+      const { error } = await db.from('folders').delete().eq('id', f.id).eq('owner_id', uid);
+      if (error) throw new ToolError(error.message);
+      return { deleted: f.name, moved_diagrams: files.data?.length ?? 0, moved_folders: subs.data?.length ?? 0, moved_to: pathOf(folders, up) ?? 'top level' };
     },
   },
   {
@@ -374,7 +622,7 @@ async function handle(msg: Rpc, uid: string) {
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER,
-        instructions: 'DevArt draws architecture and database diagrams from text. Call get_syntax_guide before writing code (type erd for relational tables, docdb for document collections). Use list_diagrams and get_diagram to read existing diagrams, create_diagram or update_diagram to draw, and render_diagram to check the result. For databases, export_schema turns a design into SQL, Prisma, Drizzle and more, check_schema reviews it, and import_sql reads CREATE TABLE statements. When a diagram belongs in a Markdown file or document, do not write a Mermaid block: create it with create_diagram and embed: true (or call share_diagram for an existing one) and paste the returned embed.markdown. That shows a live image of the diagram that links to a view-only page with zoom, pan and full screen; later update_diagram calls change the image in place.',
+        instructions: 'DevArt draws architecture and database diagrams from text. Call get_syntax_guide before writing code (type erd for relational tables, docdb for document collections). Use list_diagrams, search_diagrams and get_diagram to read existing diagrams, create_diagram or update_diagram to draw, and render_diagram to check the result. For databases, export_schema turns a design into SQL, Prisma, Drizzle and more, check_schema reviews it, and import_sql reads CREATE TABLE statements. Diagrams can be organised in folders: list_folders shows the tree, create_folder, update_folder (rename, move, icon, colour, pin) and delete_folder manage it, move_diagrams files diagrams into a folder, pin_diagram pins one, and create_diagram takes a folder_id. When a diagram belongs in a Markdown file or document, do not write a Mermaid block: create it with create_diagram and embed: true (or call share_diagram for an existing one) and paste the returned embed.markdown. That shows a live image of the diagram that links to a view-only page with zoom, pan and full screen; later update_diagram calls change the image in place.',
       });
     }
     case 'ping': return ok(msg.id, {});
